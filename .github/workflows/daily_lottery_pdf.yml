@@ -1,0 +1,39 @@
+name: Daily Sri Lanka Lottery PDF Emailer
+
+on:
+  schedule:
+    # 01:30 UTC = 07:00 AM Sri Lanka Time (UTC+5:30)
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  send-lottery-pdf:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install srilanka-lottery pandas fpdf2
+
+      - name: Run 7-month analyzer, generate PDF & send email
+        env:
+          GMAIL_SENDER: naveenchalaka96@gmail.com
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: python lottery_pdf_mailer.py
+
+      - name: Cache historical CSVs for fast daily runs
+        run: |
+          git config user.name "Lottery Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add lottery_history/
+          git diff --staged --quiet || git commit -m "Update 7-month lottery CSV cache"
+          git push
