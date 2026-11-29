@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import shutil
 import smtplib
 import requests
 import pandas as pd
@@ -13,6 +14,7 @@ from fpdf.fonts import FontFace
 
 # ================= CONFIGURATION =================
 LOOKBACK_DAYS = 210  # ~7 months of historical data
+CACHE_VERSION = "v2_zodiac"
 DATA_DIR = "lottery_history"
 PDF_DIR = "reports"
 
@@ -71,18 +73,55 @@ def get_date_range(days: int):
     return [(today - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(1, days + 1)]
 
 
+def clean_stale_cache(min_date: str):
+    """Delete legacy v1 CSVs once, prune rows older than LOOKBACK_DAYS, and remove old PDFs."""
+    version_file = os.path.join(DATA_DIR, ".cache_version")
+    current_version = ""
+    if os.path.exists(version_file):
+        with open(version_file, "r", encoding="utf-8") as f:
+            current_version = f.read().strip()
+
+    # 1. Wipe old v1 CSVs completely when upgrading cache version
+    if current_version != CACHE_VERSION:
+        print(f"Upgrading cache to {CACHE_VERSION}: deleting old CSV files...")
+        if os.path.exists(DATA_DIR):
+            shutil.rmtree(DATA_DIR)
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(version_file, "w", encoding="utf-8") as f:
+            f.write(CACHE_VERSION)
+    else:
+        # 2. Prune rows older than the 210-day lookback window from existing CSVs
+        for fname in os.listdir(DATA_DIR):
+            if fname.endswith(".csv"):
+                fpath = os.path.join(DATA_DIR, fname)
+                try:
+                    df = pd.read_csv(fpath)
+                    if not df.empty and "date" in df.columns:
+                        df = df[df["date"].astype(str) >= min_date]
+                        df.to_csv(fpath, index=False)
+                except Exception:
+                    os.remove(fpath)
+
+    # 3. Clean up previously generated local PDFs so disk/repo stays tidy
+    if os.path.exists(PDF_DIR):
+        for fname in os.listdir(PDF_DIR):
+            if fname.endswith(".pdf"):
+                try:
+                    os.remove(os.path.join(PDF_DIR, fname))
+                except Exception:
+                    pass
+
+
 def extract_zodiac_or_letter(container) -> str:
     """Extract single letter OR Zodiac sign from text, img alt/title, or icon src."""
     if container is None:
         return ""
 
-    # 1. Check all text tokens inside the draw row/balls
     raw_text = container.get_text(" ", strip=True)
     for token in re.findall(r"[A-Za-z]+", raw_text):
         if token.lower() in ZODIAC_SIGNS:
             return token.capitalize()
 
-    # 2. Check images (DLB/NLB often render Zodiac signs as <img alt="Virgo"> or lagna_6.png)
     for img in container.find_all("img"):
         alt = (img.get("alt") or img.get("title") or "").strip()
         for token in re.findall(r"[A-Za-z]+", alt):
@@ -98,7 +137,6 @@ def extract_zodiac_or_letter(container) -> str:
         if m and m.group(1) in LAGNA_INDEX_MAP:
             return LAGNA_INDEX_MAP[m.group(1)]
 
-    # 3. Otherwise look for a standalone single English letter (A-Z)
     single_letters = re.findall(r"\b([A-Z])\b", raw_text)
     if single_letters:
         return single_letters[0]
@@ -146,12 +184,10 @@ def scrape_nlb_game_history(lottery_name: str, slug: str, min_date: str) -> pd.D
         resp = requests.get(url, headers=HEADERS, timeout=20)
         if resp.status_code == 200:
             soup = BeautifulSoup(resp.text, "html.parser")
-            # NLB renders each draw in <tr> rows or result blocks containing date + balls
             for row in soup.select("table tr, .result-row, .lottery-result"):
                 text = row.get_text(" ", strip=True)
                 date_match = re.search(r"(\d{4}-\d{2}-\d{2})", text)
                 if not date_match:
-                    # Try formats like '29 Nov 2026' or '2026/11/29'
                     alt_date = re.search(r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})", text)
                     if alt_date:
                         try:
@@ -169,15 +205,12 @@ def scrape_nlb_game_history(lottery_name: str, slug: str, min_date: str) -> pd.D
                 if d_str < min_date or d_str in fetched_dates:
                     continue
 
-                # Extract balls / list items
                 balls = [li.get_text(strip=True) for li in row.select("ol li, ul.balls li, .ball, .number")]
                 if not balls:
-                    # Fallback: parse tokens after the date
                     after_date = text.split(date_match.group(0))[-1] if date_match else text
                     balls = re.findall(r"\b\d{1,2}\b", after_date)
 
                 letter_or_zodiac = extract_zodiac_or_letter(row)
-                # Also check if any ball itself is a letter or Zodiac sign
                 num_tokens = []
                 for b in balls:
                     b_clean = b.strip()
@@ -218,12 +251,7 @@ def scrape_dlb_game_history(lottery_name: str, lottery_id: str, dates: list) -> 
 
     if os.path.exists(csv_path):
         df_existing = pd.read_csv(csv_path)
-        # Re-fetch Lagna Wasana if its letter/zodiac column was previously blank
-        if lottery_name == "Lagna Wasana" and df_existing["letter"].isna().all():
-            df_existing = pd.DataFrame(columns=["date", "draw_info", "letter", "numbers"])
-            fetched_dates = set()
-        else:
-            fetched_dates = set(df_existing["date"].astype(str))
+        fetched_dates = set(df_existing["date"].astype(str))
     else:
         df_existing = pd.DataFrame(columns=["date", "draw_info", "letter", "numbers"])
         fetched_dates = set()
@@ -239,7 +267,6 @@ def scrape_dlb_game_history(lottery_name: str, lottery_id: str, dates: list) -> 
         if d in fetched_dates:
             continue
         try:
-            # DLB AJAX / result endpoint by lottery ID and date
             resp = session.post(
                 "https://www.dlb.lk/result/pagination_re",
                 data={"lottery_id": lottery_id, "date": d, "last_id": 0},
@@ -431,7 +458,6 @@ def generate_pdf_report(day_predictions: dict, today_name: str) -> str:
         pdf.set_font("Helvetica", "", 8.5)
         pdf.set_text_color(20, 20, 20)
 
-        # Slightly wider Hot/Due columns to fit Zodiac names like "Sagittarius"
         col_widths = (14, 44, 16, 31, 31, 54)
         with pdf.table(
             col_widths=col_widths,
@@ -503,6 +529,7 @@ def main():
     print(f"[{datetime.now()}] Syncing 7-month historical lottery archive (NLB & DLB)...")
     dates = get_date_range(LOOKBACK_DAYS)
     min_date = dates[-1]
+    clean_stale_cache(min_date)
     datasets = []
 
     for game_name, slug in NLB_GAMES.items():
