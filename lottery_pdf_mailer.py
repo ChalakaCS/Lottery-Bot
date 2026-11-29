@@ -18,7 +18,7 @@ from srilanka_lottery import (
 
 # ================= CONFIGURATION =================
 LOOKBACK_DAYS = 210  # ~7 months of historical data
-CACHE_VERSION = "v3_hybrid"
+CACHE_VERSION = "v4_zodiac_text"
 DATA_DIR = "lottery_history"
 PDF_DIR = "reports"
 
@@ -28,9 +28,20 @@ SENDER_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")
 
 DAYS_ORDER = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
-ZODIAC_SIGNS = {
-    "aries", "taurus", "gemini", "cancer", "leo", "virgo",
-    "libra", "scorpio", "sagittarius", "capricorn", "aquarius", "pisces"
+# English + Sinhala Romanized Zodiac normalization -> Clean English Name
+ZODIAC_NORMALIZE = {
+    "aries": "Aries", "mesha": "Aries",
+    "taurus": "Taurus", "vrishabha": "Taurus", "wushabha": "Taurus",
+    "gemini": "Gemini", "mithuna": "Gemini",
+    "cancer": "Cancer", "kataka": "Cancer",
+    "leo": "Leo", "simha": "Leo", "sinha": "Leo",
+    "virgo": "Virgo", "kanya": "Virgo",
+    "libra": "Libra", "thula": "Libra", "tula": "Libra",
+    "scorpio": "Scorpio", "vrishchika": "Scorpio", "wushchika": "Scorpio",
+    "sagittarius": "Sagittarius", "dhanu": "Sagittarius",
+    "capricorn": "Capricorn", "makara": "Capricorn",
+    "aquarius": "Aquarius", "kumbha": "Aquarius",
+    "pisces": "Pisces", "meena": "Pisces", "mina": "Pisces",
 }
 
 # DLB Lagna Wasana icon index mapping (1 = Aries ... 12 = Pisces)
@@ -62,6 +73,8 @@ DLB_GAMES = [
     "Jaya Sampatha",
     "Sasiri",
 ]
+
+ZODIAC_GAMES = {"Handahana", "Suba Dawasak", "Lagna Wasana"}
 
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(PDF_DIR, exist_ok=True)
@@ -110,58 +123,109 @@ def clean_stale_cache(min_date: str):
                     pass
 
 
-def clean_number_list(raw_nums: list, is_single_digit_game: bool = False) -> list:
-    """Split concatenated numbers like '391216' into ['39', '12', '16']."""
-    cleaned = []
-    for item in raw_nums:
-        digits = re.sub(r"\D", "", str(item))
-        if not digits:
-            continue
-        if is_single_digit_game:
-            cleaned.extend(list(digits))
-        elif len(digits) > 2 and len(digits) % 2 == 0:
-            cleaned.extend([digits[i:i+2] for i in range(0, len(digits), 2)])
-        else:
-            cleaned.append(digits)
-    return cleaned
+def normalize_zodiac_or_letter(val: str) -> str:
+    """Convert any letter or English/Sinhala Zodiac string into clean English text."""
+    if not val:
+        return ""
+    s = str(val).strip()
+    if s.lower() in {"nan", "none", "null", ""}:
+        return ""
+    for token in re.findall(r"[A-Za-z]+", s):
+        low = token.lower()
+        if low in ZODIAC_NORMALIZE:
+            return ZODIAC_NORMALIZE[low]
+    if re.fullmatch(r"[A-Za-z]", s):
+        return s.upper()
+    return ""
+
+
+def extract_zodiac_from_dict(res: dict) -> str:
+    """Check all possible dictionary keys in srilanka-lottery response."""
+    if not isinstance(res, dict):
+        return ""
+    for key in ["zodiac", "zodiac_sign", "lagna", "sign", "letter", "special", "extra"]:
+        if key in res and res[key]:
+            norm = normalize_zodiac_or_letter(res[key])
+            if norm:
+                return norm
+    # Scan all values in case it's stored under an unexpected key
+    for v in res.values():
+        if isinstance(v, str):
+            norm = normalize_zodiac_or_letter(v)
+            if norm in ZODIAC_NORMALIZE.values():
+                return norm
+    return ""
 
 
 def extract_zodiac_from_html(html_text: str) -> str:
-    """Extract Zodiac sign from text or <img alt/src> tags."""
+    """Extract English Zodiac sign name from HTML text, class names, or <img alt/src> tags."""
     soup = BeautifulSoup(html_text, "html.parser")
+
+    # 1. Check visible text tokens
     raw_text = soup.get_text(" ", strip=True)
     for token in re.findall(r"[A-Za-z]+", raw_text):
-        if token.lower() in ZODIAC_SIGNS:
-            return token.capitalize()
+        low = token.lower()
+        if low in ZODIAC_NORMALIZE:
+            return ZODIAC_NORMALIZE[low]
 
-    for img in soup.find_all("img"):
-        alt = (img.get("alt") or img.get("title") or "").strip()
-        for token in re.findall(r"[A-Za-z]+", alt):
-            if token.lower() in ZODIAC_SIGNS:
-                return token.capitalize()
+    # 2. Check image alt/title/src and element classes (e.g., class="zodiac virgo" or lagna_6.png)
+    for tag in soup.find_all(["img", "li", "span", "div"]):
+        attrs_text = " ".join([
+            str(tag.get("alt") or ""),
+            str(tag.get("title") or ""),
+            str(tag.get("src") or ""),
+            " ".join(tag.get("class") or []),
+        ]).lower()
 
-        src = (img.get("src") or "").lower()
-        for z in ZODIAC_SIGNS:
-            if z in src:
-                return z.capitalize()
+        for z_key, z_eng in ZODIAC_NORMALIZE.items():
+            if re.search(rf"\b{z_key}\b", attrs_text) or z_key in attrs_text:
+                return z_eng
 
-        m = re.search(r"lagna[_-]?(\d{1,2})", src)
+        m = re.search(r"lagna[_-]?(\d{1,2})", attrs_text)
         if m and m.group(1) in LAGNA_INDEX_MAP:
             return LAGNA_INDEX_MAP[m.group(1)]
 
     return ""
 
 
+def clean_number_list(raw_nums: list, is_single_digit_game: bool = False) -> list:
+    """Split concatenated numbers like '0235' or '391216' into ['02', '35'] / ['39', '12', '16']."""
+    cleaned = []
+    for item in raw_nums:
+        # First split on spaces or hyphens if multiple numbers are inside one string
+        parts = re.split(r"[\s\-]+", str(item).strip())
+        for part in parts:
+            digits = re.sub(r"\D", "", part)
+            if not digits:
+                continue
+            if is_single_digit_game:
+                cleaned.extend(list(digits))
+            elif len(digits) > 2 and len(digits) % 2 == 0:
+                cleaned.extend([digits[i:i+2] for i in range(0, len(digits), 2)])
+            else:
+                cleaned.append(digits)
+    return cleaned
+
+
 # ================= NLB HYBRID SCRAPER =================
-def scrape_nlb_single_date(slug: str, date_str: str, is_single_digit: bool):
-    """Try srilanka-lottery first; fall back to cloudscraper on nlb.lk/results/<slug>/<date>."""
+def scrape_nlb_single_date(lottery_name: str, slug: str, date_str: str, is_single_digit: bool):
+    is_zodiac = lottery_name in ZODIAC_GAMES
+
     # 1. Library attempt
     try:
         res = scrape_nlb_result(slug, date_str)
         if res and res.get("numbers"):
-            ltr = str(res.get("letter") or res.get("zodiac") or "").strip()
-            if ltr.lower() in ZODIAC_SIGNS:
-                ltr = ltr.capitalize()
+            ltr = extract_zodiac_from_dict(res)
+            # If Zodiac lottery returned numbers without Zodiac text, fetch HTML page directly
+            if is_zodiac and ltr not in ZODIAC_NORMALIZE.values():
+                try:
+                    page = scraper.get(f"https://www.nlb.lk/results/{slug}/{date_str}", timeout=12)
+                    if page.status_code == 200:
+                        z_html = extract_zodiac_from_html(page.text)
+                        if z_html:
+                            ltr = z_html
+                except Exception:
+                    pass
             nums = clean_number_list(res["numbers"], is_single_digit_game=is_single_digit)
             if nums:
                 return {"date": date_str, "letter": ltr, "numbers": ",".join(nums)}
@@ -179,10 +243,11 @@ def scrape_nlb_single_date(slug: str, date_str: str, is_single_digit: bool):
             num_tokens = []
             for b in balls:
                 b_clean = b.strip()
-                if b_clean.lower() in ZODIAC_SIGNS:
-                    ltr = b_clean.capitalize()
-                elif re.fullmatch(r"[A-Za-z]", b_clean) and not ltr:
-                    ltr = b_clean.upper()
+                norm = normalize_zodiac_or_letter(b_clean)
+                if norm in ZODIAC_NORMALIZE.values():
+                    ltr = norm
+                elif len(norm) == 1 and not ltr:
+                    ltr = norm
                 elif re.fullmatch(r"\d{1,2}", b_clean):
                     num_tokens.append(b_clean)
             nums = clean_number_list(num_tokens, is_single_digit_game=is_single_digit)
@@ -209,7 +274,7 @@ def update_nlb_history(lottery_name: str, slug: str, dates: list) -> pd.DataFram
     for d in dates:
         if d in fetched_dates:
             continue
-        row = scrape_nlb_single_date(slug, d, is_single_digit)
+        row = scrape_nlb_single_date(lottery_name, slug, d, is_single_digit)
         if row:
             new_rows.append(row)
         time.sleep(0.2)
@@ -227,16 +292,21 @@ def update_nlb_history(lottery_name: str, slug: str, dates: list) -> pd.DataFram
     return df_existing
 
 
-# ================= DLB HYBRID SCRAPER (WITH LAGNA ZODIAC EXTRACTION) =================
+# ================= DLB HYBRID SCRAPER =================
 def fetch_dlb_lagna_zodiac(date_str: str) -> str:
-    """Fetch Zodiac sign for Lagna Wasana from DLB result page."""
-    try:
-        url = f"https://www.dlb.lk/result/2/{date_str}"
-        resp = scraper.get(url, timeout=12)
-        if resp.status_code == 200:
-            return extract_zodiac_from_html(resp.text)
-    except Exception:
-        pass
+    """Fetch English Zodiac sign name for Lagna Wasana from DLB result endpoints."""
+    for url in [f"https://www.dlb.lk/result/2/{date_str}", "https://www.dlb.lk/result/pagination_re"]:
+        try:
+            if "pagination_re" in url:
+                resp = scraper.post(url, data={"lottery_id": "2", "date": date_str, "last_id": 0}, timeout=12)
+            else:
+                resp = scraper.get(url, timeout=12)
+            if resp.status_code == 200 and resp.text.strip():
+                z = extract_zodiac_from_html(resp.text)
+                if z:
+                    return z
+        except Exception:
+            continue
     return ""
 
 
@@ -260,14 +330,9 @@ def update_dlb_history(lottery_name: str, dates: list) -> pd.DataFrame:
         try:
             res = scrape_dlb_result(lottery_name, d)
             if res and res.get("numbers"):
-                ltr = str(res.get("letter") or res.get("zodiac") or "").strip()
-                if ltr.lower() in {"nan", "none"}:
-                    ltr = ""
-                if ltr.lower() in ZODIAC_SIGNS:
-                    ltr = ltr.capitalize()
+                ltr = extract_zodiac_from_dict(res)
 
-                # If Lagna Wasana returned empty letter, extract Zodiac sign from DLB page
-                if lottery_name == "Lagna Wasana" and not ltr:
+                if lottery_name == "Lagna Wasana" and ltr not in ZODIAC_NORMALIZE.values():
                     ltr = fetch_dlb_lagna_zodiac(d)
 
                 nums = clean_number_list(res["numbers"], is_single_digit_game=is_single_digit)
@@ -485,7 +550,7 @@ def send_email_with_pdf(pdf_path: str, today_name: str):
         f"Attached is your daily Sri Lanka NLB & DLB statistical lottery prediction report for {today_name}, "
         f"{datetime.now().strftime('%B %d, %Y')}.\n\n"
         f"Highlights in today's PDF:\n"
-        f"- Priority Section: Today's ({today_name}) NLB & DLB draws with letters, Zodiac signs, and numbers.\n"
+        f"- Priority Section: Today's ({today_name}) NLB & DLB draws with English letters, Zodiac signs, and numbers.\n"
         f"- Upcoming Schedule: Predictions for all other days of the week.\n\n"
         f"Best regards,\n"
         f"Automated Lottery Analyzer"
