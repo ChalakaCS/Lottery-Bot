@@ -220,13 +220,18 @@ class LotteryPDF(FPDF):
         self.cell(0, 8, f"Page {self.page_no()}/{{nb}} | Statistical trend report only - lottery draws are random.", align="C")
 
 
+def safe_text(val) -> str:
+    """Replace non-Latin-1 punctuation with ASCII equivalents so Helvetica never crashes."""
+    s = str(val).replace("—", "-").replace("–", "-").replace("’", "'").replace("“", '"').replace("”", '"')
+    return s.encode("latin-1", errors="replace").decode("latin-1")
+
+
 def generate_pdf_report(day_predictions: dict, today_name: str) -> str:
     pdf = LotteryPDF(orientation="P", unit="mm", format="A4")
     pdf.alias_nb_pages()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
 
-    # Order days so TODAY comes first, followed by the remaining 6 days in chronological order
     today_idx = DAYS_ORDER.index(today_name)
     ordered_days = [DAYS_ORDER[(today_idx + i) % 7] for i in range(7)]
 
@@ -237,23 +242,21 @@ def generate_pdf_report(day_predictions: dict, today_name: str) -> str:
 
         is_today = (idx == 0)
 
-        # Section Banner
         if is_today:
-            pdf.set_fill_color(18, 92, 64)  # Deep Emerald Green for Priority Today
+            pdf.set_fill_color(18, 92, 64)
             pdf.set_text_color(255, 255, 255)
-            title_text = f"  PRIORITY: TODAY'S PREDICTIONS ({day.upper()})"
+            title_text = safe_text(f"  PRIORITY: TODAY'S PREDICTIONS ({day.upper()})")
         else:
             if pdf.get_y() > 235:
                 pdf.add_page()
             pdf.set_fill_color(230, 236, 245)
             pdf.set_text_color(25, 45, 75)
-            title_text = f"  {day.upper()} DRAWS - UPCOMING SCHEDULE"
+            title_text = safe_text(f"  {day.upper()} DRAWS - UPCOMING SCHEDULE")
 
         pdf.set_font("Helvetica", "B", 11)
         pdf.cell(0, 8, title_text, new_x="LMARGIN", new_y="NEXT", fill=True)
         pdf.ln(2)
 
-        # Table Styling
         header_style = FontFace(emphasis="BOLD", color=(255, 255, 255), fill_color=(40, 65, 100))
         pdf.set_font("Helvetica", "", 9)
         pdf.set_text_color(20, 20, 20)
@@ -268,16 +271,16 @@ def generate_pdf_report(day_predictions: dict, today_name: str) -> str:
         ) as table:
             hdr = table.row()
             for h in ["Board", "Lottery Name", "Draws", "Hot Letter", "Due Letter", "Predicted Numbers"]:
-                hdr.cell(h)
+                hdr.cell(safe_text(h))
 
             for r in rows:
                 row = table.row()
-                row.cell(r["board"])
-                row.cell(r["lottery"])
-                row.cell(str(r["draws"]))
-                row.cell(r["hot_letter"])
-                row.cell(r["overdue_letter"])
-                row.cell(r["predicted_numbers"])
+                row.cell(safe_text(r["board"]))
+                row.cell(safe_text(r["lottery"]))
+                row.cell(safe_text(r["draws"]))
+                row.cell(safe_text(r["hot_letter"]))
+                row.cell(safe_text(r["overdue_letter"]))
+                row.cell(safe_text(r["predicted_numbers"]))
 
         pdf.ln(6)
 
