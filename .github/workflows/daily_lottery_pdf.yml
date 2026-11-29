@@ -22,7 +22,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install requests beautifulsoup4 pandas fpdf2
+        run: pip install srilanka-lottery cloudscraper beautifulsoup4 pandas fpdf2
 
       - name: Run 7-month analyzer, generate PDF & send email
         env:
