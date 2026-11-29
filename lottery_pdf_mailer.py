@@ -247,7 +247,7 @@ def generate_pdf_report(day_predictions: dict, today_name: str) -> str:
                 pdf.add_page()
             pdf.set_fill_color(230, 236, 245)
             pdf.set_text_color(25, 45, 75)
-            title_text = f"  {day.upper()} DRAWS — UPCOMING SCHEDULE"
+            title_text = f"  {day.upper()} DRAWS - UPCOMING SCHEDULE"
 
         pdf.set_font("Helvetica", "B", 11)
         pdf.cell(0, 8, title_text, new_x="LMARGIN", new_y="NEXT", fill=True)
