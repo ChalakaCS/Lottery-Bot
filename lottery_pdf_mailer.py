@@ -583,7 +583,8 @@ class LotteryPDF(FPDF):
         self.sl_now = sl_now
         if self.has_sinhala_font:
             self.add_font("NotoSinhala", "", SINHALA_FONT_PATH)
-            self.add_font("NotoSinhala", "B", SINHALA_FONT_PATH)
+            # Keep Helvetica as primary font for English/Latin and use NotoSinhala ONLY for Sinhala glyphs
+            self.set_fallback_fonts(["NotoSinhala"])
 
     def header(self):
         self.set_font("Helvetica", "B", 14)
@@ -639,11 +640,10 @@ def generate_pdf_report(day_predictions: dict, today_name: str, has_sinhala_font
         pdf.ln(2)
 
         header_style = FontFace(emphasis="BOLD", color=(255, 255, 255), fill_color=(40, 65, 100))
-        body_font = "NotoSinhala" if has_sinhala_font else "Helvetica"
-        pdf.set_font(body_font, "", 8.5)
+        # Keep Helvetica as primary table font; NotoSinhala triggers automatically as fallback
+        pdf.set_font("Helvetica", "", 8.5)
         pdf.set_text_color(20, 20, 20)
 
-        # Wide 34mm columns for Hot/Due Letter/Sign to fit bilingual 'Sagittarius (ධනු)' cleanly
         col_widths = (13, 41, 14, 35, 35, 52)
         with pdf.table(
             col_widths=col_widths,
