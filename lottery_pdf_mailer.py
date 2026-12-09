@@ -8,6 +8,7 @@ import cloudscraper
 import pandas as pd
 from bs4 import BeautifulSoup
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from collections import Counter, defaultdict
 from email.message import EmailMessage
 from fpdf import FPDF
@@ -18,10 +19,13 @@ from srilanka_lottery import (
 )
 
 # ================= CONFIGURATION =================
+SL_TZ = ZoneInfo("Asia/Colombo")
 LOOKBACK_DAYS = 210  # ~7 months of historical data
 CACHE_VERSION = "v5_accuracy_fix"
 DATA_DIR = "lottery_history"
 PDF_DIR = "reports"
+FONT_DIR = "fonts"
+SINHALA_FONT_PATH = os.path.join(FONT_DIR, "NotoSansSinhala-Regular.ttf")
 
 RECIPIENT_EMAIL = "naveenchalaka96@gmail.com"
 SENDER_EMAIL = os.getenv("GMAIL_SENDER", "naveenchalaka96@gmail.com")
@@ -30,7 +34,6 @@ SENDER_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")
 DAYS_ORDER = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 # Game schema: (expected_number_count, is_single_digit_positional, draw_type)
-# draw_type: "letter" (A-Z), "zodiac" (12 signs), or "none" (numbers only)
 GAME_SCHEMAS = {
     # NLB Games
     "Govisetha": (4, False, "letter"),
@@ -92,9 +95,22 @@ ZODIAC_NORMALIZE = {
     "pisces": "Pisces", "meena": "Pisces", "mina": "Pisces", "මීන": "Pisces",
 }
 
-ZODIAC_ENGLISH_SET = set(ZODIAC_NORMALIZE.values())
+# English Zodiac -> Bilingual Display Label for PDF
+ZODIAC_BILINGUAL = {
+    "Aries": "Aries (මේෂ)",
+    "Taurus": "Taurus (වෘෂභ)",
+    "Gemini": "Gemini (මිථුන)",
+    "Cancer": "Cancer (කටක)",
+    "Leo": "Leo (සිංහ)",
+    "Virgo": "Virgo (කන්‍යා)",
+    "Libra": "Libra (තුලා)",
+    "Scorpio": "Scorpio (වෘශ්චික)",
+    "Sagittarius": "Sagittarius (ධනු)",
+    "Capricorn": "Capricorn (මකර)",
+    "Aquarius": "Aquarius (කුම්භ)",
+    "Pisces": "Pisces (මීන)",
+}
 
-# Icon index mapping (1 = Aries ... 12 = Pisces)
 LAGNA_INDEX_MAP = {
     "1": "Aries", "2": "Taurus", "3": "Gemini", "4": "Cancer",
     "5": "Leo", "6": "Virgo", "7": "Libra", "8": "Scorpio",
@@ -103,12 +119,39 @@ LAGNA_INDEX_MAP = {
 
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(PDF_DIR, exist_ok=True)
+os.makedirs(FONT_DIR, exist_ok=True)
 
 scraper = cloudscraper.create_scraper(browser={"browser": "chrome", "platform": "windows", "mobile": False})
 
 
+def ensure_sinhala_font() -> bool:
+    """Download NotoSansSinhala-Regular.ttf if not already cached in fonts/."""
+    if os.path.exists(SINHALA_FONT_PATH) and os.path.getsize(SINHALA_FONT_PATH) > 10000:
+        return True
+    font_urls = [
+        "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansSinhala/NotoSansSinhala-Regular.ttf",
+        "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssinhala/NotoSansSinhala%5Bwdth%2Cwght%5D.ttf",
+    ]
+    for url in font_urls:
+        try:
+            resp = scraper.get(url, timeout=20)
+            if resp.status_code == 200 and len(resp.content) > 10000:
+                with open(SINHALA_FONT_PATH, "wb") as f:
+                    f.write(resp.content)
+                print("Downloaded NotoSansSinhala font successfully.")
+                return True
+        except Exception:
+            continue
+    print("Warning: Could not download Sinhala font; falling back to English Zodiac labels.")
+    return False
+
+
+def get_sl_now() -> datetime:
+    return datetime.now(SL_TZ)
+
+
 def get_date_range(days: int):
-    today = datetime.now()
+    today = get_sl_now()
     return [(today - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(1, days + 1)]
 
 
@@ -157,7 +200,6 @@ def normalize_token(val: str, draw_type: str) -> str:
         return ""
 
     if draw_type == "zodiac":
-        # Check Sinhala Unicode first
         for sin_key, eng_val in ZODIAC_NORMALIZE.items():
             if sin_key in s.lower():
                 return eng_val
@@ -168,7 +210,6 @@ def normalize_token(val: str, draw_type: str) -> str:
         return ""
 
     if draw_type == "letter":
-        # Strictly A-Z single uppercase letter (prevents digits like '1' leaking into Mega Power)
         s_up = s.upper()
         if re.fullmatch(r"[A-Z]", s_up):
             return s_up
@@ -199,7 +240,6 @@ def extract_zodiac_from_html(html_text: str) -> str:
             if key in attrs_text:
                 return eng_val
 
-        # Match icon filenames like lagna_6.png, zodiac-06.png, sign_6.jpg
         m = re.search(r"(?:lagna|zodiac|sign)[_-]?0?(\d{1,2})\.(?:png|jpg|jpeg|svg|webp)", attrs_text)
         if m and m.group(1) in LAGNA_INDEX_MAP:
             return LAGNA_INDEX_MAP[m.group(1)]
@@ -221,13 +261,11 @@ def clean_and_enforce_schema(raw_nums: list, lottery_name: str) -> list:
             if is_single_digit:
                 cleaned.extend(list(digits))
             else:
-                # Split any 4-digit or 6-digit concatenated pairs (e.g. '3514' -> '35', '14')
                 if len(digits) > 2 and len(digits) % 2 == 0:
                     cleaned.extend([digits[i:i+2].zfill(2) for i in range(0, len(digits), 2)])
                 elif len(digits) <= 2:
                     cleaned.append(digits.zfill(2))
 
-    # Enforce exact main ball count (strips Suba Dawasak's trailing 7 promotional digits!)
     if len(cleaned) >= expected_count:
         return cleaned[:expected_count]
     return cleaned
@@ -235,9 +273,8 @@ def clean_and_enforce_schema(raw_nums: list, lottery_name: str) -> list:
 
 # ================= NLB HYBRID SCRAPER =================
 def scrape_nlb_single_date(lottery_name: str, slug: str, date_str: str):
-    expected_count, is_single_digit, draw_type = GAME_SCHEMAS[lottery_name]
+    expected_count, _, draw_type = GAME_SCHEMAS[lottery_name]
 
-    # 1. Library attempt
     try:
         res = scrape_nlb_result(slug, date_str)
         if res and res.get("numbers"):
@@ -249,7 +286,6 @@ def scrape_nlb_single_date(lottery_name: str, slug: str, date_str: str):
                         if token:
                             break
 
-            # If Zodiac game returned numbers without Zodiac text, fetch HTML directly
             if draw_type == "zodiac" and not token:
                 try:
                     page = scraper.get(f"https://www.nlb.lk/results/{slug}/{date_str}", timeout=12)
@@ -264,7 +300,6 @@ def scrape_nlb_single_date(lottery_name: str, slug: str, date_str: str):
     except Exception:
         pass
 
-    # 2. Direct HTML fallback via cloudscraper
     try:
         url = f"https://www.nlb.lk/results/{slug}/{date_str}"
         resp = scraper.get(url, timeout=15)
@@ -327,7 +362,6 @@ def update_nlb_history(lottery_name: str, slug: str, dates: list) -> pd.DataFram
 
 # ================= DLB HYBRID SCRAPER =================
 def fetch_dlb_zodiac(lottery_id: str, date_str: str) -> str:
-    """Fetch English Zodiac sign name from DLB's direct result page or AJAX endpoint."""
     for url in [f"https://www.dlb.lk/result/{lottery_id}/{date_str}", "https://www.dlb.lk/result/pagination_re"]:
         try:
             if "pagination_re" in url:
@@ -399,10 +433,6 @@ def update_dlb_history(lottery_name: str, lottery_id: str, dates: list) -> pd.Da
 
 # ================= WEIGHTED STATISTICAL ENGINE =================
 def score_items_recency_and_gap(series_list: list, decay: float = 0.03):
-    """
-    Compute composite score combining exponential recency-weighted frequency (65%)
-    and overdue gap pressure (35%). Returns (best_hot_item, best_due_item, ranked_list).
-    """
     n_draws = len(series_list)
     if n_draws == 0:
         return "-", "-", []
@@ -412,7 +442,7 @@ def score_items_recency_and_gap(series_list: list, decay: float = 0.03):
     last_seen = {}
 
     for idx, items in enumerate(series_list):
-        w = math.exp(-decay * idx)  # Newer draws carry higher weight
+        w = math.exp(-decay * idx)
         for item in items:
             if not item:
                 continue
@@ -439,17 +469,19 @@ def score_items_recency_and_gap(series_list: list, decay: float = 0.03):
     ranked_due = [k for k, _ in sorted(overdue_scores.items(), key=lambda x: x[1], reverse=True)]
 
     hot_pick = ranked_hot[0]
-    # Ensure Due Letter/Sign is distinct from Hot Letter/Sign when at least 2 symbols exist
     due_pick = next((x for x in ranked_due if x != hot_pick), ranked_due[0])
 
     return hot_pick, due_pick, ranked_hot
 
 
-def compute_stats_for_subset(df_sub: pd.DataFrame, df_full: pd.DataFrame, lottery_name: str) -> dict:
-    """
-    Blend 70% weekday-specific history with 30% overall 210-day momentum,
-    and use positional column modeling for single-digit lotteries.
-    """
+def format_bilingual_token(token: str, has_sinhala_font: bool) -> str:
+    """Append Sinhala Zodiac script (e.g. 'Leo (සිංහ)') when Sinhala font is loaded."""
+    if has_sinhala_font and token in ZODIAC_BILINGUAL:
+        return ZODIAC_BILINGUAL[token]
+    return token
+
+
+def compute_stats_for_subset(df_sub: pd.DataFrame, df_full: pd.DataFrame, lottery_name: str, has_sinhala_font: bool) -> dict:
     expected_count, is_single_digit, draw_type = GAME_SCHEMAS[lottery_name]
     if df_full.empty:
         return None
@@ -457,13 +489,11 @@ def compute_stats_for_subset(df_sub: pd.DataFrame, df_full: pd.DataFrame, lotter
     df_sub = df_sub.sort_values(by="date", ascending=False).reset_index(drop=True)
     df_full = df_full.sort_values(by="date", ascending=False).reset_index(drop=True)
 
-    # Combine weekday subset (duplicated twice for 2:1 weighting) + recent full history
     if len(df_sub) >= 3:
         df_blended = pd.concat([df_sub, df_sub, df_full.head(60)], ignore_index=True)
     else:
         df_blended = df_full
 
-    # 1. Letter / Zodiac Sign Prediction
     if draw_type == "none":
         hot_token, due_token = "-", "-"
     else:
@@ -471,11 +501,11 @@ def compute_stats_for_subset(df_sub: pd.DataFrame, df_full: pd.DataFrame, lotter
         for _, row in df_blended.iterrows():
             tok = normalize_token(row["letter"], draw_type)
             token_series.append([tok] if tok else [])
-        hot_token, due_token, _ = score_items_recency_and_gap(token_series)
+        raw_hot, raw_due, _ = score_items_recency_and_gap(token_series)
+        hot_token = format_bilingual_token(raw_hot, has_sinhala_font)
+        due_token = format_bilingual_token(raw_due, has_sinhala_font)
 
-    # 2. Number Prediction
     if is_single_digit:
-        # Positional column-by-column prediction (e.g., 6 slots for Mahajana, 9 for Ada Sampatha)
         predicted_digits = []
         for pos in range(expected_count):
             pos_series = []
@@ -487,14 +517,12 @@ def compute_stats_for_subset(df_sub: pd.DataFrame, df_full: pd.DataFrame, lotter
             predicted_digits.append(best_digit if best_digit != "-" else "0")
         predicted_str = " - ".join(predicted_digits)
     else:
-        # Multi-ball pool prediction (e.g., 4 balls 01-80, or 3 balls for Suba Dawasak/Sasiri)
         num_series = []
         for _, row in df_blended.iterrows():
             nums = [n.strip().zfill(2) for n in str(row["numbers"]).split(",") if n.strip()]
             num_series.append(nums[:expected_count])
         _, _, ranked_nums = score_items_recency_and_gap(num_series)
         selected = ranked_nums[:expected_count]
-        # Sort main balls ascending (keeping Super Ball at the end for 5-ball games)
         if expected_count == 5 and len(selected) == 5:
             main_balls = sorted(selected[:4])
             selected = main_balls + [selected[4]]
@@ -510,7 +538,7 @@ def compute_stats_for_subset(df_sub: pd.DataFrame, df_full: pd.DataFrame, lotter
     }
 
 
-def analyze_all_days(datasets: list) -> dict:
+def analyze_all_days(datasets: list, has_sinhala_font: bool) -> dict:
     day_predictions = {day: [] for day in DAYS_ORDER}
 
     for item in datasets:
@@ -529,7 +557,7 @@ def analyze_all_days(datasets: list) -> dict:
             if len(df_day) == 0:
                 continue
 
-            stats = compute_stats_for_subset(df_day, df, name)
+            stats = compute_stats_for_subset(df_day, df, name, has_sinhala_font)
             if stats:
                 day_predictions[day].append({
                     "board": board,
@@ -544,12 +572,19 @@ def analyze_all_days(datasets: list) -> dict:
 
 
 # ================= PDF GENERATOR =================
-def safe_text(val) -> str:
-    s = str(val).replace("—", "-").replace("–", "-").replace("’", "'").replace("“", '"').replace("”", '"')
-    return s.encode("latin-1", errors="replace").decode("latin-1")
+def clean_punctuation(val) -> str:
+    return str(val).replace("—", "-").replace("–", "-").replace("’", "'").replace("“", '"').replace("”", '"')
 
 
 class LotteryPDF(FPDF):
+    def __init__(self, has_sinhala_font: bool, sl_now: datetime, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.has_sinhala_font = has_sinhala_font
+        self.sl_now = sl_now
+        if self.has_sinhala_font:
+            self.add_font("NotoSinhala", "", SINHALA_FONT_PATH)
+            self.add_font("NotoSinhala", "B", SINHALA_FONT_PATH)
+
     def header(self):
         self.set_font("Helvetica", "B", 14)
         self.set_text_color(20, 60, 110)
@@ -558,7 +593,7 @@ class LotteryPDF(FPDF):
         self.set_text_color(90, 90, 90)
         self.cell(
             0, 5,
-            safe_text(f"Generated on {datetime.now().strftime('%A, %B %d, %Y')} | Lookback Window: Past {LOOKBACK_DAYS} Days (~7 Months)"),
+            clean_punctuation(f"Generated on {self.sl_now.strftime('%A, %B %d, %Y')} | Lookback Window: Past {LOOKBACK_DAYS} Days (~7 Months)"),
             new_x="LMARGIN", new_y="NEXT", align="C"
         )
         self.ln(4)
@@ -570,8 +605,8 @@ class LotteryPDF(FPDF):
         self.cell(0, 8, f"Page {self.page_no()}/{{nb}} | Recency-weighted statistical trend report - lottery draws are random.", align="C")
 
 
-def generate_pdf_report(day_predictions: dict, today_name: str) -> str:
-    pdf = LotteryPDF(orientation="P", unit="mm", format="A4")
+def generate_pdf_report(day_predictions: dict, today_name: str, has_sinhala_font: bool, sl_now: datetime) -> str:
+    pdf = LotteryPDF(has_sinhala_font=has_sinhala_font, sl_now=sl_now, orientation="P", unit="mm", format="A4")
     pdf.alias_nb_pages()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
@@ -591,69 +626,71 @@ def generate_pdf_report(day_predictions: dict, today_name: str) -> str:
         if is_today:
             pdf.set_fill_color(18, 92, 64)
             pdf.set_text_color(255, 255, 255)
-            title_text = safe_text(f"  PRIORITY: TODAY'S PREDICTIONS ({day.upper()})")
+            title_text = clean_punctuation(f"  PRIORITY: TODAY'S PREDICTIONS ({day.upper()})")
         else:
             if pdf.get_y() > 235:
                 pdf.add_page()
             pdf.set_fill_color(230, 236, 245)
             pdf.set_text_color(25, 45, 75)
-            title_text = safe_text(f"  {day.upper()} DRAWS - UPCOMING SCHEDULE")
+            title_text = clean_punctuation(f"  {day.upper()} DRAWS - UPCOMING SCHEDULE")
 
         pdf.set_font("Helvetica", "B", 11)
         pdf.cell(0, 8, title_text, new_x="LMARGIN", new_y="NEXT", fill=True)
         pdf.ln(2)
 
         header_style = FontFace(emphasis="BOLD", color=(255, 255, 255), fill_color=(40, 65, 100))
-        pdf.set_font("Helvetica", "", 8.5)
+        body_font = "NotoSinhala" if has_sinhala_font else "Helvetica"
+        pdf.set_font(body_font, "", 8.5)
         pdf.set_text_color(20, 20, 20)
 
-        col_widths = (14, 44, 16, 31, 31, 54)
+        # Wide 34mm columns for Hot/Due Letter/Sign to fit bilingual 'Sagittarius (ධනු)' cleanly
+        col_widths = (13, 41, 14, 35, 35, 52)
         with pdf.table(
             col_widths=col_widths,
             headings_style=header_style,
-            line_height=6,
+            line_height=6.5,
             padding=1.5,
             text_align=("CENTER", "LEFT", "CENTER", "CENTER", "CENTER", "CENTER"),
         ) as table:
             hdr = table.row()
             for h in ["Board", "Lottery Name", "Draws", "Hot Letter/Sign", "Due Letter/Sign", "Predicted Numbers"]:
-                hdr.cell(safe_text(h))
+                hdr.cell(clean_punctuation(h))
 
             for r in rows:
                 row = table.row()
-                row.cell(safe_text(r["board"]))
-                row.cell(safe_text(r["lottery"]))
-                row.cell(safe_text(r["draws"]))
-                row.cell(safe_text(r["hot_letter"]))
-                row.cell(safe_text(r["overdue_letter"]))
-                row.cell(safe_text(r["predicted_numbers"]))
+                row.cell(clean_punctuation(r["board"]))
+                row.cell(clean_punctuation(r["lottery"]))
+                row.cell(clean_punctuation(r["draws"]))
+                row.cell(clean_punctuation(r["hot_letter"]))
+                row.cell(clean_punctuation(r["overdue_letter"]))
+                row.cell(clean_punctuation(r["predicted_numbers"]))
 
         pdf.ln(6)
 
     if total_sections == 0:
         raise RuntimeError("No lottery draws were fetched for any game. Check network/scraper logs above.")
 
-    filename = f"Sri_Lanka_Lottery_Predictions_{datetime.now().strftime('%Y-%m-%d')}.pdf"
+    filename = f"Sri_Lanka_Lottery_Predictions_{sl_now.strftime('%Y-%m-%d')}.pdf"
     filepath = os.path.join(PDF_DIR, filename)
     pdf.output(filepath)
     return filepath
 
 
-def send_email_with_pdf(pdf_path: str, today_name: str):
+def send_email_with_pdf(pdf_path: str, today_name: str, sl_now: datetime):
     if not SENDER_APP_PASSWORD:
         raise ValueError("GMAIL_APP_PASSWORD environment variable is missing.")
 
     msg = EmailMessage()
-    msg["Subject"] = f"Daily Sri Lanka Lottery Predictions ({today_name} Priority) - {datetime.now().strftime('%Y-%m-%d')}"
+    msg["Subject"] = f"Daily Sri Lanka Lottery Predictions ({today_name} Priority) - {sl_now.strftime('%Y-%m-%d')}"
     msg["From"] = SENDER_EMAIL
     msg["To"] = RECIPIENT_EMAIL
 
     body = (
         f"Hi Naveen,\n\n"
         f"Attached is your daily Sri Lanka NLB & DLB statistical lottery prediction report for {today_name}, "
-        f"{datetime.now().strftime('%B %d, %Y')}.\n\n"
+        f"{sl_now.strftime('%B %d, %Y')}.\n\n"
         f"Highlights in today's PDF:\n"
-        f"- Priority Section: Today's ({today_name}) NLB & DLB draws with recency-weighted letters, Zodiac signs, and numbers.\n"
+        f"- Priority Section: Today's ({today_name}) NLB & DLB draws with letters, bilingual Zodiac signs (English & Sinhala), and numbers.\n"
         f"- Upcoming Schedule: Predictions for all other days of the week.\n\n"
         f"Best regards,\n"
         f"Automated Lottery Analyzer"
@@ -678,7 +715,9 @@ def send_email_with_pdf(pdf_path: str, today_name: str):
 
 
 def main():
-    print(f"[{datetime.now()}] Syncing 7-month historical lottery archive (NLB & DLB)...")
+    sl_now = get_sl_now()
+    print(f"[{sl_now}] Syncing 7-month historical lottery archive (NLB & DLB)...")
+    has_sinhala_font = ensure_sinhala_font()
     dates = get_date_range(LOOKBACK_DAYS)
     min_date = dates[-1]
     clean_stale_cache(min_date)
@@ -694,12 +733,12 @@ def main():
         df = update_dlb_history(game_name, lottery_id, dates)
         datasets.append({"board": "DLB", "name": game_name, "df": df})
 
-    today_name = datetime.now().strftime("%A")
-    day_predictions = analyze_all_days(datasets)
-    pdf_path = generate_pdf_report(day_predictions, today_name)
+    today_name = sl_now.strftime("%A")
+    day_predictions = analyze_all_days(datasets, has_sinhala_font)
+    pdf_path = generate_pdf_report(day_predictions, today_name, has_sinhala_font, sl_now)
     print(f"PDF generated: {pdf_path}")
 
-    send_email_with_pdf(pdf_path, today_name)
+    send_email_with_pdf(pdf_path, today_name, sl_now)
 
 
 if __name__ == "__main__":
