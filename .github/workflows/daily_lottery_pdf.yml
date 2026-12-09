@@ -2,8 +2,8 @@ name: Daily Sri Lanka Lottery PDF Emailer
 
 on:
   schedule:
-    # 01:30 UTC = 07:00 AM Sri Lanka Time (UTC+5:30)
-    - cron: "30 1 * * *"
+    # 02:20 UTC = 07:50 AM IST (UTC+5:30) -> Delivers in inbox ~8:00 AM IST
+    - cron: "20 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -30,10 +30,10 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
         run: python lottery_pdf_mailer.py
 
-      - name: Cache historical CSVs for fast daily runs
+      - name: Cache historical CSVs and font for fast daily runs
         run: |
           git config user.name "Lottery Bot"
           git config user.email "bot@users.noreply.github.com"
-          git add -A lottery_history/
+          git add -A lottery_history/ fonts/
           git diff --staged --quiet || git commit -m "Update 7-month lottery CSV cache"
           git push
