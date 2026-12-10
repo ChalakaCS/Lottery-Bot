@@ -21,7 +21,7 @@ from srilanka_lottery import (
 # ================= CONFIGURATION =================
 SL_TZ = ZoneInfo("Asia/Colombo")
 LOOKBACK_DAYS = 210  # ~7 months of historical data
-CACHE_VERSION = "v6_zodiac_heal"
+CACHE_VERSION = "v7_verified_zodiac"
 DATA_DIR = "lottery_history"
 PDF_DIR = "reports"
 FONT_DIR = "fonts"
@@ -82,7 +82,6 @@ DLB_GAMES = {
     "Sasiri": "14",
 }
 
-# English + Romanized Sinhala + Sinhala Unicode Zodiac mapping -> Clean English Name
 ZODIAC_NORMALIZE = {
     "aries": "Aries", "mesha": "Aries", "මේෂ": "Aries",
     "taurus": "Taurus", "vrishabha": "Taurus", "wushabha": "Taurus", "වෘෂභ": "Taurus",
@@ -124,18 +123,6 @@ os.makedirs(PDF_DIR, exist_ok=True)
 os.makedirs(FONT_DIR, exist_ok=True)
 
 scraper = cloudscraper.create_scraper(browser={"browser": "chrome", "platform": "windows", "mobile": False})
-DLB_SESSION_INITIALIZED = False
-
-
-def init_dlb_session():
-    global DLB_SESSION_INITIALIZED
-    if DLB_SESSION_INITIALIZED:
-        return
-    try:
-        scraper.get("https://www.dlb.lk/result/", timeout=15)
-        DLB_SESSION_INITIALIZED = True
-    except Exception:
-        pass
 
 
 def download_file_if_missing(dest_path: str, urls: list) -> bool:
@@ -191,10 +178,7 @@ def get_date_range(days: int):
 
 
 def clean_stale_cache(min_date: str):
-    """
-    When upgrading to v6_zodiac_heal, keep all non-zodiac CSVs intact and only
-    reset the 3 zodiac CSVs (Handahana, Suba Dawasak, Lagna Wasana) so they heal fast.
-    """
+    """Refresh only the 3 Zodiac CSVs when upgrading to v7_verified_zodiac."""
     version_file = os.path.join(DATA_DIR, ".cache_version")
     current_version = ""
     if os.path.exists(version_file):
@@ -202,9 +186,8 @@ def clean_stale_cache(min_date: str):
             current_version = f.read().strip()
 
     if current_version != CACHE_VERSION:
-        print(f"Upgrading cache to {CACHE_VERSION}: refreshing Zodiac CSVs...")
-        zodiac_files = ["nlb_handahana.csv", "nlb_suba-dawasak.csv", "dlb_lagna-wasana.csv"]
-        for zf in zodiac_files:
+        print(f"Upgrading cache to {CACHE_VERSION}: resetting Zodiac CSVs...")
+        for zf in ["nlb_handahana.csv", "nlb_suba-dawasak.csv", "dlb_lagna-wasana.csv"]:
             zpath = os.path.join(DATA_DIR, zf)
             if os.path.exists(zpath):
                 os.remove(zpath)
@@ -259,36 +242,17 @@ def normalize_token(val: str, draw_type: str) -> str:
     return ""
 
 
-def scan_dict_for_token(res: dict, draw_type: str) -> str:
-    """Scan every key and value in srilanka-lottery result dict for a valid letter or Zodiac."""
-    if not isinstance(res, dict) or draw_type == "none":
+def extract_zodiac_from_element(soup_el) -> str:
+    """Extract Zodiac sign from a BeautifulSoup row/cell (text, Sinhala, or <img> icon)."""
+    if soup_el is None:
         return ""
-    priority_keys = ["zodiac", "zodiac_sign", "lagna", "sign", "letter", "special", "extra"]
-    for k in priority_keys:
-        if k in res and res[k]:
-            tok = normalize_token(res[k], draw_type)
-            if tok:
-                return tok
-    if draw_type == "zodiac":
-        for k, v in res.items():
-            if k == "numbers":
-                continue
-            tok = normalize_token(str(v), "zodiac")
-            if tok:
-                return tok
-    return ""
 
-
-def extract_zodiac_from_html(html_text: str) -> str:
-    """Extract English Zodiac name from HTML text, Sinhala labels, CSS classes, or <img alt/src>."""
-    soup = BeautifulSoup(html_text, "html.parser")
-    raw_text = soup.get_text(" ", strip=True).lower()
-
+    raw_text = soup_el.get_text(" ", strip=True).lower()
     for key, eng_val in ZODIAC_NORMALIZE.items():
-        if key in raw_text:
+        if re.search(rf"\b{re.escape(key)}\b", raw_text) or key in raw_text:
             return eng_val
 
-    for tag in soup.find_all(["img", "li", "span", "div", "td", "i"]):
+    for tag in soup_el.find_all(["img", "li", "span", "div", "i"]):
         attrs_text = " ".join([
             str(tag.get("alt") or ""),
             str(tag.get("title") or ""),
@@ -300,10 +264,35 @@ def extract_zodiac_from_html(html_text: str) -> str:
             if key in attrs_text:
                 return eng_val
 
-        # Match icon filenames like lagna_6.png, zodiac-06.png, sign_6.jpg, l6.png
-        m = re.search(r"(?:lagna|zodiac|sign|z)[_-]?0?(\d{1,2})\.(?:png|jpg|jpeg|svg|webp)", attrs_text)
+        # Match icon filenames like /zodiac/6.png, lagna_06.png, sign-6.jpg, 6.svg
+        m = re.search(r"(?:lagna|zodiac|sign|images?|icons?)[/_-]?0?(\d{1,2})\.(?:png|jpg|jpeg|svg|webp)", attrs_text)
         if m and m.group(1) in LAGNA_INDEX_MAP:
             return LAGNA_INDEX_MAP[m.group(1)]
+
+    return ""
+
+
+def parse_flexible_date(text: str) -> str:
+    """Parse dates like 'Wednesday December 09, 2026' or '2026-Dec-09' into 'YYYY-MM-DD'."""
+    m_iso = re.search(r"(\d{4})-(\d{2})-(\d{2})", text)
+    if m_iso:
+        return m_iso.group(0)
+
+    m_dlb = re.search(r"(\d{4})-([A-Za-z]{3})-(\d{2})", text)
+    if m_dlb:
+        try:
+            dt = datetime.strptime(m_dlb.group(0), "%Y-%b-%d")
+            return dt.strftime("%Y-%m-%d")
+        except Exception:
+            pass
+
+    m_nlb = re.search(r"([A-Za-z]+)\s+(\d{1,2}),\s+(\d{4})", text)
+    if m_nlb:
+        try:
+            dt = datetime.strptime(f"{m_nlb.group(1)} {m_nlb.group(2)} {m_nlb.group(3)}", "%B %d %Y")
+            return dt.strftime("%Y-%m-%d")
+        except Exception:
+            pass
 
     return ""
 
@@ -331,66 +320,74 @@ def clean_and_enforce_schema(raw_nums: list, lottery_name: str) -> list:
     return cleaned
 
 
-# ================= NLB HYBRID SCRAPER =================
-def scrape_nlb_single_date(lottery_name: str, slug: str, date_str: str):
-    expected_count, _, draw_type = GAME_SCHEMAS[lottery_name]
+# ================= VERIFIED NLB ZODIAC ARCHIVE SCRAPER =================
+def fetch_nlb_zodiac_archive(lottery_name: str, slug: str, min_date: str) -> pd.DataFrame:
+    """
+    Directly scrape https://www.nlb.lk/results/{slug}?page=1..15 where NLB lists
+    each draw date alongside its exact Zodiac name (e.g. 'SCORPIO; 24; 39; 50; 58').
+    """
+    expected_count, _, _ = GAME_SCHEMAS[lottery_name]
+    rows_by_date = {}
 
-    # 1. Library attempt
-    try:
-        res = scrape_nlb_result(slug, date_str)
-        if res and res.get("numbers"):
-            token = scan_dict_for_token(res, draw_type)
-
-            # For Zodiac games (Handahana / Suba Dawasak), fetch HTML directly if Zodiac is missing
-            if draw_type == "zodiac" and not token:
-                for url in [f"https://www.nlb.lk/results/{slug}/{date_str}", f"https://www.nlb.lk/results/{slug}"]:
-                    try:
-                        page = scraper.get(url, timeout=12)
-                        if page.status_code == 200:
-                            token = extract_zodiac_from_html(page.text)
-                            if token:
-                                break
-                    except Exception:
-                        continue
-
-            nums = clean_and_enforce_schema(res["numbers"], lottery_name)
-            if len(nums) == expected_count:
-                return {"date": date_str, "letter": token, "numbers": ",".join(nums)}
-    except Exception:
-        pass
-
-    # 2. Direct HTML fallback via cloudscraper
-    try:
-        url = f"https://www.nlb.lk/results/{slug}/{date_str}"
-        resp = scraper.get(url, timeout=15)
-        if resp.status_code == 200 and "No Results" not in resp.text:
+    for page_num in range(1, 18):
+        url = f"https://www.nlb.lk/results/{slug}" if page_num == 1 else f"https://www.nlb.lk/results/{slug}?page={page_num}"
+        try:
+            resp = scraper.get(url, timeout=15)
+            if resp.status_code != 200:
+                break
             soup = BeautifulSoup(resp.text, "html.parser")
-            token = extract_zodiac_from_html(resp.text) if draw_type == "zodiac" else ""
+            tr_list = soup.select("table tr")
+            if not tr_list:
+                break
 
-            balls = [li.get_text(strip=True) for li in soup.select("ol li, ul.balls li, .ball, .number, .zodiac")]
-            num_tokens = []
-            for b in balls:
-                b_clean = b.strip()
-                if draw_type == "letter" and not token and re.fullmatch(r"[A-Za-z]", b_clean):
-                    token = b_clean.upper()
-                elif draw_type == "zodiac" and not token:
-                    z = normalize_token(b_clean, "zodiac")
-                    if z:
-                        token = z
-                elif re.fullmatch(r"\d+", b_clean):
-                    num_tokens.append(b_clean)
+            oldest_on_page = None
+            found_any = False
 
-            nums = clean_and_enforce_schema(num_tokens, lottery_name)
-            if len(nums) == expected_count:
-                return {"date": date_str, "letter": token, "numbers": ",".join(nums)}
-    except Exception:
-        pass
+            for tr in tr_list:
+                row_text = tr.get_text(" ", strip=True)
+                date_str = parse_flexible_date(row_text)
+                if not date_str:
+                    continue
 
-    return None
+                found_any = True
+                oldest_on_page = date_str
+                if date_str < min_date:
+                    continue
+
+                zodiac = extract_zodiac_from_element(tr)
+                # Extract ball numbers from <li> elements (excluding promotional tables if separated)
+                balls = [li.get_text(strip=True) for li in tr.select("ol li, ul li, .ball, .number")]
+                num_tokens = [b for b in balls if re.fullmatch(r"\d{1,2}", b)]
+                if not num_tokens:
+                    # Fallback: numbers appearing after the year in row text
+                    after_year = re.split(r"\b20\d{2}\b", row_text, maxsplit=1)[-1]
+                    num_tokens = re.findall(r"\b\d{2}\b", after_year)
+
+                nums = clean_and_enforce_schema(num_tokens, lottery_name)
+                if len(nums) == expected_count and zodiac:
+                    rows_by_date[date_str] = {
+                        "date": date_str,
+                        "letter": zodiac,
+                        "numbers": ",".join(nums),
+                    }
+
+            if not found_any or (oldest_on_page and oldest_on_page < min_date):
+                break
+            time.sleep(0.25)
+        except Exception:
+            break
+
+    df = pd.DataFrame(list(rows_by_date.values()))
+    if not df.empty:
+        df.sort_values(by="date", ascending=False, inplace=True)
+    return df
 
 
 def update_nlb_history(lottery_name: str, slug: str, dates: list) -> pd.DataFrame:
     csv_path = os.path.join(DATA_DIR, f"nlb_{slug}.csv")
+    min_date = dates[-1]
+    _, _, draw_type = GAME_SCHEMAS[lottery_name]
+
     if os.path.exists(csv_path):
         df_existing = pd.read_csv(csv_path)
         fetched_dates = set(df_existing["date"].astype(str))
@@ -398,14 +395,38 @@ def update_nlb_history(lottery_name: str, slug: str, dates: list) -> pd.DataFram
         df_existing = pd.DataFrame(columns=["date", "letter", "numbers"])
         fetched_dates = set()
 
+    # Dedicated archive scraper for Zodiac games (Handahana & Suba Dawasak)
+    if draw_type == "zodiac":
+        missing_dates = [d for d in dates if d not in fetched_dates]
+        if missing_dates:
+            df_archive = fetch_nlb_zodiac_archive(lottery_name, slug, min_date)
+            if not df_archive.empty:
+                df_combined = pd.concat([df_existing, df_archive], ignore_index=True)
+                df_combined.drop_duplicates(subset=["date"], keep="last", inplace=True)
+                df_combined.sort_values(by="date", ascending=False, inplace=True)
+                df_combined.to_csv(csv_path, index=False)
+                sample_z = sorted(df_combined["letter"].dropna().unique().tolist())
+                print(f"  -> {lottery_name}: {len(df_combined)} draws saved | Zodiacs found: {sample_z}")
+                return df_combined
+        sample_z = sorted(df_existing["letter"].dropna().unique().tolist()) if not df_existing.empty else []
+        print(f"  -> {lottery_name}: {len(df_existing)} draws in cache | Zodiacs: {sample_z}")
+        return df_existing
+
+    # Standard NLB letter games via srilanka-lottery
     new_rows = []
     for d in dates:
         if d in fetched_dates:
             continue
-        row = scrape_nlb_single_date(lottery_name, slug, d)
-        if row:
-            new_rows.append(row)
-        time.sleep(0.18)
+        try:
+            res = scrape_nlb_result(slug, d)
+            if res and res.get("numbers"):
+                token = normalize_token(res.get("letter") or "", "letter")
+                nums = clean_and_enforce_schema(res["numbers"], lottery_name)
+                if len(nums) == GAME_SCHEMAS[lottery_name][0]:
+                    new_rows.append({"date": d, "letter": token, "numbers": ",".join(nums)})
+            time.sleep(0.15)
+        except Exception:
+            continue
 
     if new_rows:
         df_new = pd.DataFrame(new_rows)
@@ -420,36 +441,99 @@ def update_nlb_history(lottery_name: str, slug: str, dates: list) -> pd.DataFram
     return df_existing
 
 
-# ================= DLB HYBRID SCRAPER =================
-def fetch_dlb_zodiac(lottery_id: str, date_str: str) -> str:
-    init_dlb_session()
+# ================= VERIFIED DLB LAGNA WASANA SCRAPER =================
+def fetch_dlb_lagna_archive(min_date: str) -> pd.DataFrame:
+    """
+    Scrape DLB Lagna Wasana (lottery_id=2) paginated results from dlb.lk/result/2/
+    and POST /result/pagination_re, extracting the Zodiac sign from the MAIN DRAW SIGN column.
+    """
+    rows_by_date = {}
     try:
-        resp = scraper.post(
-            "https://www.dlb.lk/result/pagination_re",
-            data={"lottery_id": lottery_id, "date": date_str, "last_id": 0},
-            headers={"X-Requested-With": "XMLHttpRequest", "Referer": "https://www.dlb.lk/result/"},
-            timeout=12,
-        )
-        if resp.status_code == 200 and resp.text.strip():
-            z = extract_zodiac_from_html(resp.text)
-            if z:
-                return z
+        resp = scraper.get("https://www.dlb.lk/result/2/", timeout=15)
+        html_chunks = [resp.text] if resp.status_code == 200 else []
     except Exception:
-        pass
+        html_chunks = []
 
-    try:
-        resp = scraper.get(f"https://www.dlb.lk/result/{lottery_id}/{date_str}", timeout=12)
-        if resp.status_code == 200 and resp.text.strip():
-            return extract_zodiac_from_html(resp.text)
-    except Exception:
-        pass
+    # Fetch additional pages via pagination_re
+    last_id = 0
+    for page_idx in range(15):
+        if page_idx > 0:
+            try:
+                r = scraper.post(
+                    "https://www.dlb.lk/result/pagination_re",
+                    data={"lottery_id": "2", "last_id": last_id},
+                    headers={"X-Requested-With": "XMLHttpRequest", "Referer": "https://www.dlb.lk/result/2/"},
+                    timeout=15,
+                )
+                if r.status_code == 200 and r.text.strip():
+                    html_chunks.append(r.text)
+                else:
+                    break
+            except Exception:
+                break
 
-    return ""
+        soup = BeautifulSoup(html_chunks[-1], "html.parser")
+        tr_list = soup.select("tr")
+        if not tr_list:
+            break
+
+        oldest_date = None
+        for tr in tr_list:
+            row_text = tr.get_text(" ", strip=True)
+            date_str = parse_flexible_date(row_text)
+            if not date_str:
+                continue
+            oldest_date = date_str
+
+            # Track draw number for pagination
+            m_draw = re.search(r"\b(\d{4,5})\b", row_text)
+            if m_draw:
+                last_id = int(m_draw.group(1))
+
+            if date_str < min_date:
+                continue
+
+            # Inspect each cell specifically for the Zodiac icon/text
+            tds = tr.find_all("td")
+            zodiac = ""
+            if len(tds) >= 2:
+                zodiac = extract_zodiac_from_element(tds[1])
+            if not zodiac:
+                zodiac = extract_zodiac_from_element(tr)
+
+            # Extract 4 main two-digit balls
+            num_tokens = []
+            search_area = tds[2] if len(tds) >= 3 else tr
+            for el in search_area.select("li, span, div, h6, b, strong"):
+                txt = el.get_text(strip=True)
+                if re.fullmatch(r"\d{2}", txt):
+                    num_tokens.append(txt)
+            if len(num_tokens) < 4:
+                after_date = re.split(r"\d{4}-[A-Za-z]{3}-\d{2}", row_text, maxsplit=1)[-1]
+                num_tokens = re.findall(r"\b\d{2}\b", after_date)
+
+            nums = clean_and_enforce_schema(num_tokens, "Lagna Wasana")
+            if len(nums) == 4 and zodiac:
+                rows_by_date[date_str] = {
+                    "date": date_str,
+                    "letter": zodiac,
+                    "numbers": ",".join(nums),
+                }
+
+        if oldest_date and oldest_date < min_date:
+            break
+        time.sleep(0.25)
+
+    df = pd.DataFrame(list(rows_by_date.values()))
+    if not df.empty:
+        df.sort_values(by="date", ascending=False, inplace=True)
+    return df
 
 
 def update_dlb_history(lottery_name: str, lottery_id: str, dates: list) -> pd.DataFrame:
     slug = lottery_name.strip().lower().replace(" ", "-")
     csv_path = os.path.join(DATA_DIR, f"dlb_{slug}.csv")
+    min_date = dates[-1]
     expected_count, _, draw_type = GAME_SCHEMAS[lottery_name]
 
     if os.path.exists(csv_path):
@@ -459,6 +543,27 @@ def update_dlb_history(lottery_name: str, lottery_id: str, dates: list) -> pd.Da
         df_existing = pd.DataFrame(columns=["date", "letter", "numbers"])
         fetched_dates = set()
 
+    if lottery_name == "Lagna Wasana":
+        missing_dates = [d for d in dates if d not in fetched_dates]
+        if missing_dates:
+            df_archive = fetch_dlb_lagna_archive(min_date)
+            if not df_archive.empty:
+                df_combined = pd.concat([df_existing, df_archive], ignore_index=True)
+                df_combined.drop_duplicates(subset=["date"], keep="last", inplace=True)
+                df_combined.sort_values(by="date", ascending=False, inplace=True)
+                df_combined.to_csv(csv_path, index=False)
+                sample_z = sorted(df_combined["letter"].dropna().unique().tolist())
+                print(f"  -> {lottery_name}: {len(df_combined)} draws saved | Zodiacs found: {sample_z}")
+                return df_combined
+
+        # Fallback to srilanka-lottery numbers if DLB table structure differs
+        if df_existing.empty:
+            print("  -> Lagna Wasana HTML icon parser returned 0 rows; falling back to library numbers...")
+        else:
+            sample_z = sorted(df_existing["letter"].dropna().unique().tolist())
+            print(f"  -> {lottery_name}: {len(df_existing)} draws in cache | Zodiacs: {sample_z}")
+            return df_existing
+
     new_rows = []
     for d in dates:
         if d in fetched_dates:
@@ -466,11 +571,7 @@ def update_dlb_history(lottery_name: str, lottery_id: str, dates: list) -> pd.Da
         try:
             res = scrape_dlb_result(lottery_name, d)
             if res and res.get("numbers"):
-                token = scan_dict_for_token(res, draw_type)
-
-                if draw_type == "zodiac" and not token:
-                    token = fetch_dlb_zodiac(lottery_id, d)
-
+                token = normalize_token(res.get("letter") or "", draw_type)
                 nums = clean_and_enforce_schema(res["numbers"], lottery_name)
                 if len(nums) == expected_count:
                     new_rows.append({
@@ -478,7 +579,7 @@ def update_dlb_history(lottery_name: str, lottery_id: str, dates: list) -> pd.Da
                         "letter": token,
                         "numbers": ",".join(nums),
                     })
-            time.sleep(0.18)
+            time.sleep(0.15)
         except Exception:
             continue
 
