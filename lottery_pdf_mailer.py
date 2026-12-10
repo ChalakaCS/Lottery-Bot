@@ -22,7 +22,7 @@ from srilanka_lottery import (
 # ================= CONFIGURATION =================
 SL_TZ = ZoneInfo("Asia/Colombo")
 LOOKBACK_DAYS = 210  # ~7 months of historical data
-CACHE_VERSION = "v8_playwright_zodiac"
+CACHE_VERSION = "v9_lagna_and_mint"
 DATA_DIR = "lottery_history"
 PDF_DIR = "reports"
 FONT_DIR = "fonts"
@@ -179,7 +179,7 @@ def get_date_range(days: int):
 
 
 def clean_stale_cache(min_date: str):
-    """Refresh only the 3 Zodiac CSVs when upgrading to v8_playwright_zodiac."""
+    """Keep all 16 working CSVs intact and reset only dlb_lagna-wasana.csv once."""
     version_file = os.path.join(DATA_DIR, ".cache_version")
     current_version = ""
     if os.path.exists(version_file):
@@ -187,11 +187,10 @@ def clean_stale_cache(min_date: str):
             current_version = f.read().strip()
 
     if current_version != CACHE_VERSION:
-        print(f"Upgrading cache to {CACHE_VERSION}: resetting Zodiac CSVs...")
-        for zf in ["nlb_handahana.csv", "nlb_suba-dawasak.csv", "dlb_lagna-wasana.csv"]:
-            zpath = os.path.join(DATA_DIR, zf)
-            if os.path.exists(zpath):
-                os.remove(zpath)
+        print(f"Upgrading cache to {CACHE_VERSION}: resetting Lagna Wasana CSV...")
+        zpath = os.path.join(DATA_DIR, "dlb_lagna-wasana.csv")
+        if os.path.exists(zpath):
+            os.remove(zpath)
         with open(version_file, "w", encoding="utf-8") as f:
             f.write(CACHE_VERSION)
 
@@ -244,7 +243,7 @@ def normalize_token(val: str, draw_type: str) -> str:
 
 
 def extract_zodiac_from_element(soup_el) -> str:
-    """Extract English Zodiac sign from a BeautifulSoup element (text, Sinhala, or <img> attributes)."""
+    """Extract English Zodiac sign from text, Sinhala labels, or <img> icon filename/index."""
     if soup_el is None:
         return ""
 
@@ -254,10 +253,11 @@ def extract_zodiac_from_element(soup_el) -> str:
             return eng_val
 
     for tag in soup_el.find_all(["img", "li", "span", "div", "i"]):
+        src = str(tag.get("src") or "").lower()
         attrs_text = " ".join([
             str(tag.get("alt") or ""),
             str(tag.get("title") or ""),
-            str(tag.get("src") or ""),
+            src,
             " ".join(tag.get("class") or []),
         ]).lower()
 
@@ -265,8 +265,8 @@ def extract_zodiac_from_element(soup_el) -> str:
             if key in attrs_text:
                 return eng_val
 
-        # Match numeric icon filenames like /zodiac/6.png, lagna_06.png, sign-6.jpg, 6.svg
-        m = re.search(r"(?:lagna|zodiac|sign|images?|icons?|uploads?)[/_-]?0?(\d{1,2})\.(?:png|jpg|jpeg|svg|webp)", attrs_text)
+        # Match numeric icon filenames like .../1.png through .../12.png or lagna_06.png
+        m = re.search(r"(?:^|[/_\-])0?(\d{1,2})\.(?:png|jpg|jpeg|svg|webp)(?:\?.*)?$", src)
         if m and m.group(1) in LAGNA_INDEX_MAP:
             return LAGNA_INDEX_MAP[m.group(1)]
 
@@ -274,7 +274,6 @@ def extract_zodiac_from_element(soup_el) -> str:
 
 
 def parse_flexible_date(text: str) -> str:
-    """Parse dates like 'Wednesday December 09, 2026' or '2026-Dec-09' into 'YYYY-MM-DD'."""
     m_iso = re.search(r"(\d{4})-(\d{2})-(\d{2})", text)
     if m_iso:
         return m_iso.group(0)
@@ -324,8 +323,8 @@ def clean_and_enforce_schema(raw_nums: list, lottery_name: str) -> list:
 # ================= PLAYWRIGHT ZODIAC BROWSER SCRAPER =================
 def scrape_zodiac_games_with_playwright(min_date: str) -> dict:
     """
-    Use a real headless Chromium browser via Playwright to bypass WAF blocks and
-    extract rendered DOM text & Zodiac icons for Handahana, Suba Dawasak, and Lagna Wasana.
+    Use headless Chromium via Playwright to fetch recent Zodiac draws for
+    Handahana, Suba Dawasak, and DLB Lagna Wasana.
     """
     results = {
         "Handahana": {},
@@ -343,16 +342,18 @@ def scrape_zodiac_games_with_playwright(min_date: str) -> dict:
             )
             page = context.new_page()
 
-            # 1. Scrape NLB Handahana & Suba Dawasak
+            # 1. Scrape NLB Handahana & Suba Dawasak (only page 1-2 needed for daily incremental sync)
             for game_name, slug in [("Handahana", "handahana"), ("Suba Dawasak", "suba-dawasak")]:
+                csv_path = os.path.join(DATA_DIR, f"nlb_{slug}.csv")
+                max_pages = 2 if os.path.exists(csv_path) else 15
                 expected_count = GAME_SCHEMAS[game_name][0]
-                for page_num in range(1, 16):
+
+                for page_num in range(1, max_pages + 1):
                     url = f"https://www.nlb.lk/results/{slug}" if page_num == 1 else f"https://www.nlb.lk/results/{slug}?page={page_num}"
                     try:
                         page.goto(url, wait_until="domcontentloaded", timeout=25000)
-                        page.wait_for_timeout(1200)
-                        html = page.content()
-                        soup = BeautifulSoup(html, "html.parser")
+                        page.wait_for_timeout(1000)
+                        soup = BeautifulSoup(page.content(), "html.parser")
                         tr_list = soup.select("table tr")
                         if not tr_list:
                             break
@@ -395,55 +396,54 @@ def scrape_zodiac_games_with_playwright(min_date: str) -> dict:
                 distinct_z = sorted({v["letter"] for v in results[game_name].values() if v["letter"]})
                 print(f"  -> Playwright {game_name}: {len(results[game_name])} rows | Zodiacs: {distinct_z}")
 
-            # 2. Scrape DLB Lagna Wasana (lottery_id=2) with "Load More" pagination
+            # 2. Scrape DLB Lagna Wasana (lottery_id=2) from dlb.lk/result/2 (card/row containers)
             try:
-                page.goto("https://www.dlb.lk/result/2/", wait_until="networkidle", timeout=30000)
+                page.goto("https://www.dlb.lk/result/2", wait_until="networkidle", timeout=30000)
                 page.wait_for_timeout(1500)
 
-                # Click Load More button repeatedly until we cover ~210 days
-                for _ in range(14):
-                    load_btn = page.locator("button:has-text('Load More'), a:has-text('Load More'), #load_more, .load-more").first
+                # Click Load More button repeatedly to load ~210 days of Lagna Wasana draws
+                for _ in range(18):
+                    load_btn = page.locator("button:has-text('Load More'), a:has-text('Load More'), #load_more, .load-more, button:has-text('MORE')").first
                     if load_btn.count() > 0 and load_btn.is_visible():
-                        load_btn.click()
-                        page.wait_for_timeout(1200)
+                        try:
+                            load_btn.click()
+                            page.wait_for_timeout(1000)
+                        except Exception:
+                            break
                     else:
                         break
 
-                html = page.content()
-                soup = BeautifulSoup(html, "html.parser")
-                tr_list = soup.select("table tr")
+                soup = BeautifulSoup(page.content(), "html.parser")
+                # DLB renders each draw inside either <tr> or card containers (.row / .result-item / div)
+                containers = soup.select("table tr")
+                if not containers:
+                    containers = [
+                        div for div in soup.find_all(["div", "li"])
+                        if parse_flexible_date(div.get_text(" ", strip=True))
+                        and len(div.find_all("img")) >= 1
+                        and len(div.get_text(" ", strip=True)) < 350
+                    ]
 
                 sample_logged = False
-                for tr in tr_list:
-                    row_text = tr.get_text(" ", strip=True)
-                    date_str = parse_flexible_date(row_text)
+                for box in containers:
+                    box_text = box.get_text(" ", strip=True)
+                    date_str = parse_flexible_date(box_text)
                     if not date_str or date_str < min_date:
                         continue
 
-                    tds = tr.find_all("td")
-                    zodiac = ""
-                    if len(tds) >= 2:
-                        zodiac = extract_zodiac_from_element(tds[1])
-                    if not zodiac:
-                        zodiac = extract_zodiac_from_element(tr)
+                    zodiac = extract_zodiac_from_element(box)
 
-                    if not sample_logged and len(tds) >= 2:
-                        imgs = [(img.get("src"), img.get("alt")) for img in tr.find_all("img")]
-                        print(f"  [Debug Lagna Wasana Row {date_str}] imgs={imgs} -> parsed_zodiac='{zodiac}'")
+                    if not sample_logged:
+                        imgs = [(img.get("src"), img.get("alt")) for img in box.find_all("img")]
+                        print(f"  [Debug Lagna Wasana {date_str}] imgs={imgs} -> zodiac='{zodiac}'")
                         sample_logged = True
 
-                    search_area = tds[2] if len(tds) >= 3 else tr
-                    num_tokens = [
-                        el.get_text(strip=True)
-                        for el in search_area.select("li, span, div, h6, b, strong")
-                        if re.fullmatch(r"\d{2}", el.get_text(strip=True))
-                    ]
-                    if len(num_tokens) < 4:
-                        after_date = re.split(r"\d{4}-[A-Za-z]{3}-\d{2}", row_text, maxsplit=1)[-1]
-                        num_tokens = re.findall(r"\b\d{2}\b", after_date)
-
+                    # Extract 4 two-digit numbers appearing after the date
+                    after_date = re.split(r"\d{4}-[A-Za-z]{3}-\d{2}|\d{4}-\d{2}-\d{2}", box_text, maxsplit=1)[-1]
+                    num_tokens = re.findall(r"\b\d{2}\b", after_date)
                     nums = clean_and_enforce_schema(num_tokens, "Lagna Wasana")
-                    if len(nums) == 4:
+
+                    if len(nums) == 4 and (date_str not in results["Lagna Wasana"] or zodiac):
                         results["Lagna Wasana"][date_str] = {
                             "date": date_str,
                             "letter": zodiac,
@@ -485,7 +485,6 @@ def update_nlb_history(lottery_name: str, slug: str, dates: list, pw_rows: dict)
         df_existing = pd.DataFrame(columns=["date", "letter", "numbers"])
         fetched_dates = set()
 
-    # Use Playwright results first for Zodiac games, with srilanka-lottery fallback so numbers never disappear
     if draw_type == "zodiac":
         new_rows = list(pw_rows.values())
         known_dates = fetched_dates | set(pw_rows.keys())
@@ -737,6 +736,10 @@ class LotteryPDF(FPDF):
             if has_bilingual_sinhala:
                 self.add_font("NotoSansSinhala", "", SINHALA_FONT_PATH)
                 self.set_fallback_fonts(["NotoSansSinhala"])
+                try:
+                    self.set_text_shaping(True)
+                except Exception:
+                    pass
 
     def header(self):
         self.set_font(self.base_font, "B", 14)
@@ -784,8 +787,9 @@ def generate_pdf_report(day_predictions: dict, today_name: str, has_unicode_lati
         is_today = (idx == 0)
 
         if is_today:
-            pdf.set_fill_color(18, 92, 64)
-            pdf.set_text_color(255, 255, 255)
+            # Soft mint/sage green fill with dark slate-green text for easy readability
+            pdf.set_fill_color(212, 237, 224)
+            pdf.set_text_color(18, 68, 48)
             title_text = clean_punctuation(f"  PRIORITY: TODAY'S PREDICTIONS ({day.upper()})")
         else:
             if pdf.get_y() > 235:
