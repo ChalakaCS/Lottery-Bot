@@ -23,7 +23,7 @@ jobs:
 
       - name: Install dependencies and Playwright Chromium
         run: |
-          pip install srilanka-lottery playwright cloudscraper beautifulsoup4 pandas fpdf2
+          pip install srilanka-lottery playwright cloudscraper beautifulsoup4 pandas fpdf2 uharfbuzz
           playwright install --with-deps chromium
 
       - name: Run 7-month analyzer, generate PDF & send email
