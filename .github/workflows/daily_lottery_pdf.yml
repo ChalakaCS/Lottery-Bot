@@ -21,8 +21,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: pip install srilanka-lottery cloudscraper beautifulsoup4 pandas fpdf2
+      - name: Install dependencies and Playwright Chromium
+        run: |
+          pip install srilanka-lottery playwright cloudscraper beautifulsoup4 pandas fpdf2
+          playwright install --with-deps chromium
 
       - name: Run 7-month analyzer, generate PDF & send email
         env:
@@ -30,7 +32,7 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
         run: python lottery_pdf_mailer.py
 
-      - name: Cache historical CSVs and font for fast daily runs
+      - name: Cache historical CSVs and fonts for fast daily runs
         run: |
           git config user.name "Lottery Bot"
           git config user.email "bot@users.noreply.github.com"
