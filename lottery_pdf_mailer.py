@@ -21,7 +21,7 @@ from srilanka_lottery import (
 # ================= CONFIGURATION =================
 SL_TZ = ZoneInfo("Asia/Colombo")
 LOOKBACK_DAYS = 210  # ~7 months of historical data
-CACHE_VERSION = "v5_accuracy_fix"
+CACHE_VERSION = "v6_zodiac_heal"
 DATA_DIR = "lottery_history"
 PDF_DIR = "reports"
 FONT_DIR = "fonts"
@@ -89,7 +89,7 @@ ZODIAC_NORMALIZE = {
     "gemini": "Gemini", "mithuna": "Gemini", "මිථුන": "Gemini",
     "cancer": "Cancer", "kataka": "Cancer", "කටක": "Cancer",
     "leo": "Leo", "simha": "Leo", "sinha": "Leo", "සිංහ": "Leo",
-    "virgo": "Virgo", "kanya": "Virgo", "කන්‍යා": "Virgo",
+    "virgo": "Virgo", "kanya": "Virgo", "කන්‍යා": "Virgo", "කන්යා": "Virgo",
     "libra": "Libra", "thula": "Libra", "tula": "Libra", "තුලා": "Libra",
     "scorpio": "Scorpio", "vrishchika": "Scorpio", "wushchika": "Scorpio", "වෘශ්චික": "Scorpio",
     "sagittarius": "Sagittarius", "dhanu": "Sagittarius", "ධනු": "Sagittarius",
@@ -98,7 +98,6 @@ ZODIAC_NORMALIZE = {
     "pisces": "Pisces", "meena": "Pisces", "mina": "Pisces", "මීන": "Pisces",
 }
 
-# English Zodiac -> Bilingual Display Label for PDF
 ZODIAC_BILINGUAL = {
     "Aries": "Aries (මේෂ)",
     "Taurus": "Taurus (වෘෂභ)",
@@ -125,6 +124,18 @@ os.makedirs(PDF_DIR, exist_ok=True)
 os.makedirs(FONT_DIR, exist_ok=True)
 
 scraper = cloudscraper.create_scraper(browser={"browser": "chrome", "platform": "windows", "mobile": False})
+DLB_SESSION_INITIALIZED = False
+
+
+def init_dlb_session():
+    global DLB_SESSION_INITIALIZED
+    if DLB_SESSION_INITIALIZED:
+        return
+    try:
+        scraper.get("https://www.dlb.lk/result/", timeout=15)
+        DLB_SESSION_INITIALIZED = True
+    except Exception:
+        pass
 
 
 def download_file_if_missing(dest_path: str, urls: list) -> bool:
@@ -143,10 +154,6 @@ def download_file_if_missing(dest_path: str, urls: list) -> bool:
 
 
 def ensure_unicode_fonts() -> tuple[bool, bool]:
-    """
-    Download NotoSans (Latin Unicode) and NotoSansSinhala (Sinhala Unicode).
-    fpdf2 requires a TrueType Unicode primary font for set_fallback_fonts() to work.
-    """
     latin_reg_ok = download_file_if_missing(
         LATIN_FONT_REGULAR,
         [
@@ -184,7 +191,10 @@ def get_date_range(days: int):
 
 
 def clean_stale_cache(min_date: str):
-    """Reset cache once when CACHE_VERSION changes; otherwise prune rows older than LOOKBACK_DAYS."""
+    """
+    When upgrading to v6_zodiac_heal, keep all non-zodiac CSVs intact and only
+    reset the 3 zodiac CSVs (Handahana, Suba Dawasak, Lagna Wasana) so they heal fast.
+    """
     version_file = os.path.join(DATA_DIR, ".cache_version")
     current_version = ""
     if os.path.exists(version_file):
@@ -192,23 +202,25 @@ def clean_stale_cache(min_date: str):
             current_version = f.read().strip()
 
     if current_version != CACHE_VERSION:
-        print(f"Upgrading cache to {CACHE_VERSION}: resetting {DATA_DIR}...")
-        if os.path.exists(DATA_DIR):
-            shutil.rmtree(DATA_DIR)
-        os.makedirs(DATA_DIR, exist_ok=True)
+        print(f"Upgrading cache to {CACHE_VERSION}: refreshing Zodiac CSVs...")
+        zodiac_files = ["nlb_handahana.csv", "nlb_suba-dawasak.csv", "dlb_lagna-wasana.csv"]
+        for zf in zodiac_files:
+            zpath = os.path.join(DATA_DIR, zf)
+            if os.path.exists(zpath):
+                os.remove(zpath)
         with open(version_file, "w", encoding="utf-8") as f:
             f.write(CACHE_VERSION)
-    else:
-        for fname in os.listdir(DATA_DIR):
-            if fname.endswith(".csv"):
-                fpath = os.path.join(DATA_DIR, fname)
-                try:
-                    df = pd.read_csv(fpath)
-                    if not df.empty and "date" in df.columns:
-                        df = df[df["date"].astype(str) >= min_date]
-                        df.to_csv(fpath, index=False)
-                except Exception:
-                    os.remove(fpath)
+
+    for fname in os.listdir(DATA_DIR):
+        if fname.endswith(".csv"):
+            fpath = os.path.join(DATA_DIR, fname)
+            try:
+                df = pd.read_csv(fpath)
+                if not df.empty and "date" in df.columns:
+                    df = df[df["date"].astype(str) >= min_date]
+                    df.to_csv(fpath, index=False)
+            except Exception:
+                os.remove(fpath)
 
     if os.path.exists(PDF_DIR):
         for fname in os.listdir(PDF_DIR):
@@ -220,7 +232,6 @@ def clean_stale_cache(min_date: str):
 
 
 def normalize_token(val: str, draw_type: str) -> str:
-    """Strictly validate output against game's draw_type ('letter', 'zodiac', or 'none')."""
     if draw_type == "none" or not val:
         return ""
     s = str(val).strip()
@@ -228,8 +239,9 @@ def normalize_token(val: str, draw_type: str) -> str:
         return ""
 
     if draw_type == "zodiac":
+        low_s = s.lower()
         for sin_key, eng_val in ZODIAC_NORMALIZE.items():
-            if sin_key in s.lower():
+            if sin_key in low_s:
                 return eng_val
         for token in re.findall(r"[A-Za-z]+", s):
             low = token.lower()
@@ -247,6 +259,26 @@ def normalize_token(val: str, draw_type: str) -> str:
     return ""
 
 
+def scan_dict_for_token(res: dict, draw_type: str) -> str:
+    """Scan every key and value in srilanka-lottery result dict for a valid letter or Zodiac."""
+    if not isinstance(res, dict) or draw_type == "none":
+        return ""
+    priority_keys = ["zodiac", "zodiac_sign", "lagna", "sign", "letter", "special", "extra"]
+    for k in priority_keys:
+        if k in res and res[k]:
+            tok = normalize_token(res[k], draw_type)
+            if tok:
+                return tok
+    if draw_type == "zodiac":
+        for k, v in res.items():
+            if k == "numbers":
+                continue
+            tok = normalize_token(str(v), "zodiac")
+            if tok:
+                return tok
+    return ""
+
+
 def extract_zodiac_from_html(html_text: str) -> str:
     """Extract English Zodiac name from HTML text, Sinhala labels, CSS classes, or <img alt/src>."""
     soup = BeautifulSoup(html_text, "html.parser")
@@ -256,7 +288,7 @@ def extract_zodiac_from_html(html_text: str) -> str:
         if key in raw_text:
             return eng_val
 
-    for tag in soup.find_all(["img", "li", "span", "div", "td"]):
+    for tag in soup.find_all(["img", "li", "span", "div", "td", "i"]):
         attrs_text = " ".join([
             str(tag.get("alt") or ""),
             str(tag.get("title") or ""),
@@ -268,7 +300,8 @@ def extract_zodiac_from_html(html_text: str) -> str:
             if key in attrs_text:
                 return eng_val
 
-        m = re.search(r"(?:lagna|zodiac|sign)[_-]?0?(\d{1,2})\.(?:png|jpg|jpeg|svg|webp)", attrs_text)
+        # Match icon filenames like lagna_6.png, zodiac-06.png, sign_6.jpg, l6.png
+        m = re.search(r"(?:lagna|zodiac|sign|z)[_-]?0?(\d{1,2})\.(?:png|jpg|jpeg|svg|webp)", attrs_text)
         if m and m.group(1) in LAGNA_INDEX_MAP:
             return LAGNA_INDEX_MAP[m.group(1)]
 
@@ -276,7 +309,6 @@ def extract_zodiac_from_html(html_text: str) -> str:
 
 
 def clean_and_enforce_schema(raw_nums: list, lottery_name: str) -> list:
-    """Split concatenated numbers and enforce exact ball count per lottery schema."""
     expected_count, is_single_digit, _ = GAME_SCHEMAS[lottery_name]
     cleaned = []
 
@@ -303,24 +335,23 @@ def clean_and_enforce_schema(raw_nums: list, lottery_name: str) -> list:
 def scrape_nlb_single_date(lottery_name: str, slug: str, date_str: str):
     expected_count, _, draw_type = GAME_SCHEMAS[lottery_name]
 
+    # 1. Library attempt
     try:
         res = scrape_nlb_result(slug, date_str)
         if res and res.get("numbers"):
-            token = ""
-            if isinstance(res, dict):
-                for k in ["zodiac", "zodiac_sign", "lagna", "sign", "letter", "special"]:
-                    if k in res and res[k]:
-                        token = normalize_token(res[k], draw_type)
-                        if token:
-                            break
+            token = scan_dict_for_token(res, draw_type)
 
+            # For Zodiac games (Handahana / Suba Dawasak), fetch HTML directly if Zodiac is missing
             if draw_type == "zodiac" and not token:
-                try:
-                    page = scraper.get(f"https://www.nlb.lk/results/{slug}/{date_str}", timeout=12)
-                    if page.status_code == 200:
-                        token = extract_zodiac_from_html(page.text)
-                except Exception:
-                    pass
+                for url in [f"https://www.nlb.lk/results/{slug}/{date_str}", f"https://www.nlb.lk/results/{slug}"]:
+                    try:
+                        page = scraper.get(url, timeout=12)
+                        if page.status_code == 200:
+                            token = extract_zodiac_from_html(page.text)
+                            if token:
+                                break
+                    except Exception:
+                        continue
 
             nums = clean_and_enforce_schema(res["numbers"], lottery_name)
             if len(nums) == expected_count:
@@ -328,6 +359,7 @@ def scrape_nlb_single_date(lottery_name: str, slug: str, date_str: str):
     except Exception:
         pass
 
+    # 2. Direct HTML fallback via cloudscraper
     try:
         url = f"https://www.nlb.lk/results/{slug}/{date_str}"
         resp = scraper.get(url, timeout=15)
@@ -335,7 +367,7 @@ def scrape_nlb_single_date(lottery_name: str, slug: str, date_str: str):
             soup = BeautifulSoup(resp.text, "html.parser")
             token = extract_zodiac_from_html(resp.text) if draw_type == "zodiac" else ""
 
-            balls = [li.get_text(strip=True) for li in soup.select("ol li, ul.balls li, .ball, .number")]
+            balls = [li.get_text(strip=True) for li in soup.select("ol li, ul.balls li, .ball, .number, .zodiac")]
             num_tokens = []
             for b in balls:
                 b_clean = b.strip()
@@ -390,18 +422,28 @@ def update_nlb_history(lottery_name: str, slug: str, dates: list) -> pd.DataFram
 
 # ================= DLB HYBRID SCRAPER =================
 def fetch_dlb_zodiac(lottery_id: str, date_str: str) -> str:
-    for url in [f"https://www.dlb.lk/result/{lottery_id}/{date_str}", "https://www.dlb.lk/result/pagination_re"]:
-        try:
-            if "pagination_re" in url:
-                resp = scraper.post(url, data={"lottery_id": lottery_id, "date": date_str, "last_id": 0}, timeout=12)
-            else:
-                resp = scraper.get(url, timeout=12)
-            if resp.status_code == 200 and resp.text.strip():
-                z = extract_zodiac_from_html(resp.text)
-                if z:
-                    return z
-        except Exception:
-            continue
+    init_dlb_session()
+    try:
+        resp = scraper.post(
+            "https://www.dlb.lk/result/pagination_re",
+            data={"lottery_id": lottery_id, "date": date_str, "last_id": 0},
+            headers={"X-Requested-With": "XMLHttpRequest", "Referer": "https://www.dlb.lk/result/"},
+            timeout=12,
+        )
+        if resp.status_code == 200 and resp.text.strip():
+            z = extract_zodiac_from_html(resp.text)
+            if z:
+                return z
+    except Exception:
+        pass
+
+    try:
+        resp = scraper.get(f"https://www.dlb.lk/result/{lottery_id}/{date_str}", timeout=12)
+        if resp.status_code == 200 and resp.text.strip():
+            return extract_zodiac_from_html(resp.text)
+    except Exception:
+        pass
+
     return ""
 
 
@@ -424,13 +466,7 @@ def update_dlb_history(lottery_name: str, lottery_id: str, dates: list) -> pd.Da
         try:
             res = scrape_dlb_result(lottery_name, d)
             if res and res.get("numbers"):
-                token = ""
-                if isinstance(res, dict):
-                    for k in ["zodiac", "zodiac_sign", "lagna", "sign", "letter", "special"]:
-                        if k in res and res[k]:
-                            token = normalize_token(res[k], draw_type)
-                            if token:
-                                break
+                token = scan_dict_for_token(res, draw_type)
 
                 if draw_type == "zodiac" and not token:
                     token = fetch_dlb_zodiac(lottery_id, d)
@@ -503,7 +539,6 @@ def score_items_recency_and_gap(series_list: list, decay: float = 0.03):
 
 
 def format_bilingual_token(token: str, has_bilingual_sinhala: bool) -> str:
-    """Append Sinhala Zodiac script (e.g. 'Leo (සිංහ)') only when Unicode Latin + Sinhala fonts are loaded."""
     if has_bilingual_sinhala and token in ZODIAC_BILINGUAL:
         return ZODIAC_BILINGUAL[token]
     return token
@@ -616,7 +651,6 @@ class LotteryPDF(FPDF):
             self.base_font = "NotoSans"
             if has_bilingual_sinhala:
                 self.add_font("NotoSansSinhala", "", SINHALA_FONT_PATH)
-                # Both primary and fallback are TrueType Unicode fonts -> seamless Latin + Sinhala rendering
                 self.set_fallback_fonts(["NotoSansSinhala"])
 
     def header(self):
