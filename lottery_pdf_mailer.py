@@ -25,6 +25,9 @@ CACHE_VERSION = "v5_accuracy_fix"
 DATA_DIR = "lottery_history"
 PDF_DIR = "reports"
 FONT_DIR = "fonts"
+
+LATIN_FONT_REGULAR = os.path.join(FONT_DIR, "NotoSans-Regular.ttf")
+LATIN_FONT_BOLD = os.path.join(FONT_DIR, "NotoSans-Bold.ttf")
 SINHALA_FONT_PATH = os.path.join(FONT_DIR, "NotoSansSinhala-Regular.ttf")
 
 RECIPIENT_EMAIL = "naveenchalaka96@gmail.com"
@@ -124,26 +127,51 @@ os.makedirs(FONT_DIR, exist_ok=True)
 scraper = cloudscraper.create_scraper(browser={"browser": "chrome", "platform": "windows", "mobile": False})
 
 
-def ensure_sinhala_font() -> bool:
-    """Download NotoSansSinhala-Regular.ttf if not already cached in fonts/."""
-    if os.path.exists(SINHALA_FONT_PATH) and os.path.getsize(SINHALA_FONT_PATH) > 10000:
+def download_file_if_missing(dest_path: str, urls: list) -> bool:
+    if os.path.exists(dest_path) and os.path.getsize(dest_path) > 10000:
         return True
-    font_urls = [
-        "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansSinhala/NotoSansSinhala-Regular.ttf",
-        "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssinhala/NotoSansSinhala%5Bwdth%2Cwght%5D.ttf",
-    ]
-    for url in font_urls:
+    for url in urls:
         try:
             resp = scraper.get(url, timeout=20)
             if resp.status_code == 200 and len(resp.content) > 10000:
-                with open(SINHALA_FONT_PATH, "wb") as f:
+                with open(dest_path, "wb") as f:
                     f.write(resp.content)
-                print("Downloaded NotoSansSinhala font successfully.")
                 return True
         except Exception:
             continue
-    print("Warning: Could not download Sinhala font; falling back to English Zodiac labels.")
     return False
+
+
+def ensure_unicode_fonts() -> tuple[bool, bool]:
+    """
+    Download NotoSans (Latin Unicode) and NotoSansSinhala (Sinhala Unicode).
+    fpdf2 requires a TrueType Unicode primary font for set_fallback_fonts() to work.
+    """
+    latin_reg_ok = download_file_if_missing(
+        LATIN_FONT_REGULAR,
+        [
+            "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSans/NotoSans-Regular.ttf",
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/notosans/NotoSans%5Bwdth%2Cwght%5D.ttf",
+        ],
+    )
+    latin_bold_ok = download_file_if_missing(
+        LATIN_FONT_BOLD,
+        [
+            "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSans/NotoSans-Bold.ttf",
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/notosans/NotoSans%5Bwdth%2Cwght%5D.ttf",
+        ],
+    )
+    sinhala_ok = download_file_if_missing(
+        SINHALA_FONT_PATH,
+        [
+            "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansSinhala/NotoSansSinhala-Regular.ttf",
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssinhala/NotoSansSinhala%5Bwdth%2Cwght%5D.ttf",
+        ],
+    )
+    has_unicode_latin = latin_reg_ok and latin_bold_ok
+    has_bilingual_sinhala = has_unicode_latin and sinhala_ok
+    print(f"Fonts ready -> Unicode Latin: {has_unicode_latin}, Sinhala Fallback: {has_bilingual_sinhala}")
+    return has_unicode_latin, has_bilingual_sinhala
 
 
 def get_sl_now() -> datetime:
@@ -474,14 +502,14 @@ def score_items_recency_and_gap(series_list: list, decay: float = 0.03):
     return hot_pick, due_pick, ranked_hot
 
 
-def format_bilingual_token(token: str, has_sinhala_font: bool) -> str:
-    """Append Sinhala Zodiac script (e.g. 'Leo (සිංහ)') when Sinhala font is loaded."""
-    if has_sinhala_font and token in ZODIAC_BILINGUAL:
+def format_bilingual_token(token: str, has_bilingual_sinhala: bool) -> str:
+    """Append Sinhala Zodiac script (e.g. 'Leo (සිංහ)') only when Unicode Latin + Sinhala fonts are loaded."""
+    if has_bilingual_sinhala and token in ZODIAC_BILINGUAL:
         return ZODIAC_BILINGUAL[token]
     return token
 
 
-def compute_stats_for_subset(df_sub: pd.DataFrame, df_full: pd.DataFrame, lottery_name: str, has_sinhala_font: bool) -> dict:
+def compute_stats_for_subset(df_sub: pd.DataFrame, df_full: pd.DataFrame, lottery_name: str, has_bilingual_sinhala: bool) -> dict:
     expected_count, is_single_digit, draw_type = GAME_SCHEMAS[lottery_name]
     if df_full.empty:
         return None
@@ -502,8 +530,8 @@ def compute_stats_for_subset(df_sub: pd.DataFrame, df_full: pd.DataFrame, lotter
             tok = normalize_token(row["letter"], draw_type)
             token_series.append([tok] if tok else [])
         raw_hot, raw_due, _ = score_items_recency_and_gap(token_series)
-        hot_token = format_bilingual_token(raw_hot, has_sinhala_font)
-        due_token = format_bilingual_token(raw_due, has_sinhala_font)
+        hot_token = format_bilingual_token(raw_hot, has_bilingual_sinhala)
+        due_token = format_bilingual_token(raw_due, has_bilingual_sinhala)
 
     if is_single_digit:
         predicted_digits = []
@@ -538,7 +566,7 @@ def compute_stats_for_subset(df_sub: pd.DataFrame, df_full: pd.DataFrame, lotter
     }
 
 
-def analyze_all_days(datasets: list, has_sinhala_font: bool) -> dict:
+def analyze_all_days(datasets: list, has_bilingual_sinhala: bool) -> dict:
     day_predictions = {day: [] for day in DAYS_ORDER}
 
     for item in datasets:
@@ -557,7 +585,7 @@ def analyze_all_days(datasets: list, has_sinhala_font: bool) -> dict:
             if len(df_day) == 0:
                 continue
 
-            stats = compute_stats_for_subset(df_day, df, name, has_sinhala_font)
+            stats = compute_stats_for_subset(df_day, df, name, has_bilingual_sinhala)
             if stats:
                 day_predictions[day].append({
                     "board": board,
@@ -577,20 +605,25 @@ def clean_punctuation(val) -> str:
 
 
 class LotteryPDF(FPDF):
-    def __init__(self, has_sinhala_font: bool, sl_now: datetime, *args, **kwargs):
+    def __init__(self, has_unicode_latin: bool, has_bilingual_sinhala: bool, sl_now: datetime, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.has_sinhala_font = has_sinhala_font
         self.sl_now = sl_now
-        if self.has_sinhala_font:
-            self.add_font("NotoSinhala", "", SINHALA_FONT_PATH)
-            # Keep Helvetica as primary font for English/Latin and use NotoSinhala ONLY for Sinhala glyphs
-            self.set_fallback_fonts(["NotoSinhala"])
+        self.base_font = "Helvetica"
+
+        if has_unicode_latin:
+            self.add_font("NotoSans", "", LATIN_FONT_REGULAR)
+            self.add_font("NotoSans", "B", LATIN_FONT_BOLD)
+            self.base_font = "NotoSans"
+            if has_bilingual_sinhala:
+                self.add_font("NotoSansSinhala", "", SINHALA_FONT_PATH)
+                # Both primary and fallback are TrueType Unicode fonts -> seamless Latin + Sinhala rendering
+                self.set_fallback_fonts(["NotoSansSinhala"])
 
     def header(self):
-        self.set_font("Helvetica", "B", 14)
+        self.set_font(self.base_font, "B", 14)
         self.set_text_color(20, 60, 110)
         self.cell(0, 8, "Sri Lanka Lottery Statistical Predictions (NLB & DLB)", new_x="LMARGIN", new_y="NEXT", align="C")
-        self.set_font("Helvetica", "I", 9)
+        self.set_font(self.base_font, "", 9)
         self.set_text_color(90, 90, 90)
         self.cell(
             0, 5,
@@ -601,13 +634,20 @@ class LotteryPDF(FPDF):
 
     def footer(self):
         self.set_y(-12)
-        self.set_font("Helvetica", "I", 8)
+        self.set_font(self.base_font, "", 8)
         self.set_text_color(120, 120, 120)
         self.cell(0, 8, f"Page {self.page_no()}/{{nb}} | Recency-weighted statistical trend report - lottery draws are random.", align="C")
 
 
-def generate_pdf_report(day_predictions: dict, today_name: str, has_sinhala_font: bool, sl_now: datetime) -> str:
-    pdf = LotteryPDF(has_sinhala_font=has_sinhala_font, sl_now=sl_now, orientation="P", unit="mm", format="A4")
+def generate_pdf_report(day_predictions: dict, today_name: str, has_unicode_latin: bool, has_bilingual_sinhala: bool, sl_now: datetime) -> str:
+    pdf = LotteryPDF(
+        has_unicode_latin=has_unicode_latin,
+        has_bilingual_sinhala=has_bilingual_sinhala,
+        sl_now=sl_now,
+        orientation="P",
+        unit="mm",
+        format="A4",
+    )
     pdf.alias_nb_pages()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
@@ -635,13 +675,12 @@ def generate_pdf_report(day_predictions: dict, today_name: str, has_sinhala_font
             pdf.set_text_color(25, 45, 75)
             title_text = clean_punctuation(f"  {day.upper()} DRAWS - UPCOMING SCHEDULE")
 
-        pdf.set_font("Helvetica", "B", 11)
+        pdf.set_font(pdf.base_font, "B", 11)
         pdf.cell(0, 8, title_text, new_x="LMARGIN", new_y="NEXT", fill=True)
         pdf.ln(2)
 
         header_style = FontFace(emphasis="BOLD", color=(255, 255, 255), fill_color=(40, 65, 100))
-        # Keep Helvetica as primary table font; NotoSinhala triggers automatically as fallback
-        pdf.set_font("Helvetica", "", 8.5)
+        pdf.set_font(pdf.base_font, "", 8.5)
         pdf.set_text_color(20, 20, 20)
 
         col_widths = (13, 41, 14, 35, 35, 52)
@@ -717,7 +756,7 @@ def send_email_with_pdf(pdf_path: str, today_name: str, sl_now: datetime):
 def main():
     sl_now = get_sl_now()
     print(f"[{sl_now}] Syncing 7-month historical lottery archive (NLB & DLB)...")
-    has_sinhala_font = ensure_sinhala_font()
+    has_unicode_latin, has_bilingual_sinhala = ensure_unicode_fonts()
     dates = get_date_range(LOOKBACK_DAYS)
     min_date = dates[-1]
     clean_stale_cache(min_date)
@@ -734,8 +773,8 @@ def main():
         datasets.append({"board": "DLB", "name": game_name, "df": df})
 
     today_name = sl_now.strftime("%A")
-    day_predictions = analyze_all_days(datasets, has_sinhala_font)
-    pdf_path = generate_pdf_report(day_predictions, today_name, has_sinhala_font, sl_now)
+    day_predictions = analyze_all_days(datasets, has_bilingual_sinhala)
+    pdf_path = generate_pdf_report(day_predictions, today_name, has_unicode_latin, has_bilingual_sinhala, sl_now)
     print(f"PDF generated: {pdf_path}")
 
     send_email_with_pdf(pdf_path, today_name, sl_now)
