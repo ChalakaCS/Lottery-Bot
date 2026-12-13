@@ -730,16 +730,17 @@ class LotteryPDF(FPDF):
         self.base_font = "Helvetica"
 
         if has_unicode_latin:
+            if has_bilingual_sinhala:
+                try:
+                    self.set_text_shaping(True)
+                except Exception:
+                    pass
             self.add_font("NotoSans", "", LATIN_FONT_REGULAR)
             self.add_font("NotoSans", "B", LATIN_FONT_BOLD)
             self.base_font = "NotoSans"
             if has_bilingual_sinhala:
                 self.add_font("NotoSansSinhala", "", SINHALA_FONT_PATH)
                 self.set_fallback_fonts(["NotoSansSinhala"])
-                try:
-                    self.set_text_shaping(True)
-                except Exception:
-                    pass
 
     def header(self):
         self.set_font(self.base_font, "B", 14)
