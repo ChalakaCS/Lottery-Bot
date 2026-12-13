@@ -1,9 +1,6 @@
 name: Daily Sri Lanka Lottery PDF Emailer
 
 on:
-  schedule:
-    # 02:15 UTC = 07:45 AM IST (UTC+5:30) -> Delivers ~8:00 AM IST
-    - cron: "15 2 * * *"
   workflow_dispatch:
 
 permissions:
