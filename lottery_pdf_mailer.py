@@ -4,6 +4,7 @@ import math
 import time
 import shutil
 import smtplib
+import requests
 import cloudscraper
 import pandas as pd
 from bs4 import BeautifulSoup
@@ -60,6 +61,21 @@ GAME_SCHEMAS = {
     "Sasiri": (3, False, "none"),
 }
 
+# Games with a separate super number: (position in the stored result, highest valid number or None)
+SUPER_NUMBER = {
+    "Mega Power": (0, 26),    # letter, SUPER, then 4 main numbers
+    "Kapruka": (4, None),     # letter, 4 main numbers, then SUPER
+}
+
+# These games reuse another game's draw, so they are not an independent chance
+SAME_DRAW_AS = {
+    "Ada Sampatha": ("Mahajana Sampatha", "last 2, 3 and 4 digits"),
+    "Jaya Sampatha": ("Supiri Dhana Sampatha", "last 4 digits"),
+}
+
+WEEKDAY_WEIGHT = 3.0   # same-weekday draws count this many times more
+STALE_AFTER_DAYS = 4   # warn when a game's newest result is older than this
+
 NLB_GAMES = {
     "Govisetha": "govisetha",
     "Mahajana Sampatha": "mahajana-sampatha",
@@ -73,14 +89,14 @@ NLB_GAMES = {
 }
 
 DLB_GAMES = {
-    "Ada Kotipathi": "1",
+    "Ada Kotipathi": "11",
     "Lagna Wasana": "2",
-    "Shanida": "3",
-    "Super Ball": "6",
-    "Supiri Dhana Sampatha": "11",
+    "Shanida": "1",
+    "Super Ball": "3",
+    "Supiri Dhana Sampatha": "17",
     "Kapruka": "12",
-    "Jaya Sampatha": "13",
-    "Sasiri": "14",
+    "Jaya Sampatha": "18",
+    "Sasiri": "13",
 }
 
 ZODIAC_NORMALIZE = {
@@ -526,6 +542,31 @@ def update_nlb_history(lottery_name: str, slug: str, dates: list, pw_rows: dict)
     return df_out
 
 
+def fetch_shanida_result(date_str: str) -> dict:
+    """srilanka_lottery asks dlb.lk for Shanida with ID 5; the site's own links use ID 1."""
+    resp = requests.post(
+        "https://www.dlb.lk/home/popup",
+        data={"lottery": DLB_GAMES["Shanida"], "lotteryNo": "", "datepicker1": date_str, "lastsegment": "en"},
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:138.0) Gecko/20100101 Firefox/138.0",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": "https://www.dlb.lk/home/en",
+        },
+        timeout=10,
+    )
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    heading = soup.find("h2", class_="lot_m_re_heading")
+    title = heading.get_text(" ", strip=True) if heading else ""
+    if any(g.lower() in title.lower() for g in DLB_GAMES if g != "Shanida"):
+        return {"error": f"Asked for Shanida but the site returned '{title}'"}
+    numbers = [t.get_text(strip=True) for t in soup.select("h6.number_shanida.number_circle")]
+    if not numbers:
+        return {"error": f"No Shanida numbers in the response for {date_str} (title: '{title}')"}
+    letter = soup.find("h6", class_="eng_letter")
+    return {"letter": letter.get_text(strip=True) if letter else "", "numbers": numbers}
+
+
 def update_dlb_history(lottery_name: str, dates: list, pw_rows: dict) -> pd.DataFrame:
     slug = lottery_name.strip().lower().replace(" ", "-")
     csv_path = os.path.join(DATA_DIR, f"dlb_{slug}.csv")
@@ -560,27 +601,34 @@ def update_dlb_history(lottery_name: str, dates: list, pw_rows: dict) -> pd.Data
         return df_out
 
     new_rows = []
+    last_error = ""
     for d in dates:
         if d in fetched_dates:
             continue
         try:
-            res = scrape_dlb_result(lottery_name, d)
+            res = fetch_shanida_result(d) if lottery_name == "Shanida" else scrape_dlb_result(lottery_name, d)
+            if res and res.get("error"):
+                last_error = res["error"]
             if res and res.get("numbers"):
                 token = normalize_token(res.get("letter") or "", draw_type)
                 nums = clean_and_enforce_schema(res["numbers"], lottery_name)
                 if len(nums) == expected_count:
                     new_rows.append({"date": d, "letter": token, "numbers": ",".join(nums)})
             time.sleep(0.15)
-        except Exception:
+        except Exception as e:
+            last_error = str(e)
             continue
 
     df_out = merge_and_save_df(csv_path, df_existing, new_rows)
     print(f"  -> {lottery_name}: {len(df_out)} total draws.")
+    if df_out.empty:
+        print(f"  WARNING: {lottery_name} returned no results. Last error: {last_error or 'none reported'}")
     return df_out
 
 
 # ================= WEIGHTED STATISTICAL ENGINE =================
-def score_items_recency_and_gap(series_list: list, decay: float = 0.03):
+def score_items_recency_and_gap(series_list: list, decay: float = 0.03, boosts: list = None):
+    """series_list must hold each draw once, newest first. boosts are optional per-draw multipliers."""
     n_draws = len(series_list)
     if n_draws == 0:
         return "-", "-", []
@@ -590,7 +638,7 @@ def score_items_recency_and_gap(series_list: list, decay: float = 0.03):
     last_seen = {}
 
     for idx, items in enumerate(series_list):
-        w = math.exp(-decay * idx)
+        w = math.exp(-decay * idx) * (boosts[idx] if boosts else 1.0)
         for item in items:
             if not item:
                 continue
@@ -633,56 +681,75 @@ def compute_stats_for_subset(df_sub: pd.DataFrame, df_full: pd.DataFrame, lotter
     if df_full.empty:
         return None
 
-    df_sub = df_sub.sort_values(by="date", ascending=False).reset_index(drop=True)
+    # Every draw appears once, in true date order. Same-weekday draws get extra weight
+    # instead of being copied to the top, so "recent" and "overdue" mean what they say.
     df_full = df_full.sort_values(by="date", ascending=False).reset_index(drop=True)
-
-    if len(df_sub) >= 3:
-        df_blended = pd.concat([df_sub, df_sub, df_full.head(60)], ignore_index=True)
-    else:
-        df_blended = df_full
+    same_day_dates = set(df_sub["date"].astype(str))
+    boosts = [WEEKDAY_WEIGHT if str(d) in same_day_dates else 1.0 for d in df_full["date"]]
+    rows = [[n.strip() for n in str(x).split(",") if n.strip()] for x in df_full["numbers"]]
 
     if draw_type == "none":
         hot_token, due_token = "-", "-"
     else:
-        token_series = []
-        for _, row in df_blended.iterrows():
-            tok = normalize_token(row["letter"], draw_type)
-            token_series.append([tok] if tok else [])
-        raw_hot, raw_due, _ = score_items_recency_and_gap(token_series)
+        tokens = [normalize_token(t, draw_type) for t in df_full["letter"]]
+        raw_hot, raw_due, _ = score_items_recency_and_gap([[t] if t else [] for t in tokens], boosts=boosts)
         hot_token = format_bilingual_token(raw_hot, has_bilingual_sinhala)
         due_token = format_bilingual_token(raw_due, has_bilingual_sinhala)
 
+    super_pick = None
     if is_single_digit:
-        predicted_digits = []
+        picks = []
         for pos in range(expected_count):
-            pos_series = []
-            for _, row in df_blended.iterrows():
-                nums = [n.strip() for n in str(row["numbers"]).split(",") if n.strip()]
-                if len(nums) > pos:
-                    pos_series.append([nums[pos]])
-            best_digit, _, _ = score_items_recency_and_gap(pos_series)
-            predicted_digits.append(best_digit if best_digit != "-" else "0")
-        predicted_str = " - ".join(predicted_digits)
-    else:
-        num_series = []
-        for _, row in df_blended.iterrows():
-            nums = [n.strip().zfill(2) for n in str(row["numbers"]).split(",") if n.strip()]
-            num_series.append(nums[:expected_count])
-        _, _, ranked_nums = score_items_recency_and_gap(num_series)
-        selected = ranked_nums[:expected_count]
-        if expected_count == 5 and len(selected) == 5:
-            main_balls = sorted(selected[:4])
-            selected = main_balls + [selected[4]]
+            pos_series = [[r[pos]] if len(r) > pos else [] for r in rows]
+            best_digit, _, _ = score_items_recency_and_gap(pos_series, boosts=boosts)
+            picks.append(best_digit if best_digit != "-" else "0")
+        if lottery_name == "Ada Sampatha":
+            predicted_str = " | ".join(" ".join(part) for part in (picks[:2], picks[2:5], picks[5:]))
         else:
-            selected = sorted(selected)
-        predicted_str = " - ".join(selected)
+            predicted_str = " - ".join(picks)
+    else:
+        rows = [[n.zfill(2) for n in r[:expected_count]] for r in rows]
+        main_count = expected_count
+        if lottery_name in SUPER_NUMBER:
+            # The super number comes from its own pool, so score it separately
+            super_pos, super_max = SUPER_NUMBER[lottery_name]
+            main_count -= 1
+            super_series = [
+                [r[super_pos]] if len(r) == expected_count and (super_max is None or 1 <= int(r[super_pos]) <= super_max) else []
+                for r in rows
+            ]
+            super_pick, _, _ = score_items_recency_and_gap(super_series, boosts=boosts)
+            rows = [r[:super_pos] + r[super_pos + 1:] if len(r) == expected_count else [] for r in rows]
+
+        _, _, ranked_nums = score_items_recency_and_gap(rows, boosts=boosts)
+        picks = sorted(ranked_nums[:main_count])
+        predicted_str = " - ".join(picks)
+        if super_pick is not None:
+            predicted_str += f" | Super {super_pick}"
 
     return {
         "draws": len(df_sub),
         "hot_letter": hot_token,
         "overdue_letter": due_token,
         "predicted_numbers": predicted_str,
+        "picks": picks,
+        "super_pick": super_pick,
     }
+
+
+def find_data_warnings(datasets: list, sl_now: datetime) -> list:
+    """List games with no results, or whose newest result is old, so nothing disappears silently."""
+    warnings = []
+    cutoff = (sl_now - timedelta(days=STALE_AFTER_DAYS)).strftime("%Y-%m-%d")
+    for item in datasets:
+        df = item["df"]
+        if df.empty:
+            warnings.append(f"{item['board']} {item['name']}: no results could be fetched, so it is not in this report.")
+            continue
+        newest = str(df["date"].astype(str).max())
+        if newest < cutoff:
+            warnings.append(f"{item['board']} {item['name']}: newest result is from {newest}.")
+    return warnings
 
 
 def analyze_all_days(datasets: list, has_bilingual_sinhala: bool) -> dict:
@@ -762,7 +829,7 @@ class LotteryPDF(FPDF):
         self.cell(0, 8, f"Page {self.page_no()}/{{nb}} | Recency-weighted statistical trend report - lottery draws are random.", align="C")
 
 
-def generate_pdf_report(day_predictions: dict, today_name: str, has_unicode_latin: bool, has_bilingual_sinhala: bool, sl_now: datetime) -> str:
+def generate_pdf_report(day_predictions: dict, today_name: str, has_unicode_latin: bool, has_bilingual_sinhala: bool, sl_now: datetime, data_warnings: list = None) -> str:
     pdf = LotteryPDF(
         has_unicode_latin=has_unicode_latin,
         has_bilingual_sinhala=has_bilingual_sinhala,
@@ -774,6 +841,13 @@ def generate_pdf_report(day_predictions: dict, today_name: str, has_unicode_lati
     pdf.alias_nb_pages()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
+
+    if data_warnings:
+        pdf.set_font(pdf.base_font, "", 9)
+        pdf.set_text_color(150, 60, 20)
+        for w in data_warnings:
+            pdf.multi_cell(0, 5, clean_punctuation(f"Data warning - {w}"), new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(3)
 
     today_idx = DAYS_ORDER.index(today_name)
     ordered_days = [DAYS_ORDER[(today_idx + i) % 7] for i in range(7)]
@@ -822,7 +896,7 @@ def generate_pdf_report(day_predictions: dict, today_name: str, has_unicode_lati
             for r in rows:
                 row = table.row()
                 row.cell(clean_punctuation(r["board"]))
-                row.cell(clean_punctuation(r["lottery"]))
+                row.cell(clean_punctuation(r["lottery"] + ("*" if r["lottery"] in SAME_DRAW_AS else "")))
                 row.cell(clean_punctuation(r["draws"]))
                 row.cell(clean_punctuation(r["hot_letter"]))
                 row.cell(clean_punctuation(r["overdue_letter"]))
@@ -833,13 +907,19 @@ def generate_pdf_report(day_predictions: dict, today_name: str, has_unicode_lati
     if total_sections == 0:
         raise RuntimeError("No lottery draws were fetched for any game. Check network/scraper logs above.")
 
+    pdf.set_font(pdf.base_font, "", 8.5)
+    pdf.set_text_color(70, 70, 70)
+    for game, (parent, part) in SAME_DRAW_AS.items():
+        pdf.multi_cell(0, 5, f"* {game} uses the {part} of the {parent} draw. It is not a separate chance.",
+                       new_x="LMARGIN", new_y="NEXT")
+
     filename = f"Sri_Lanka_Lottery_Predictions_{sl_now.strftime('%Y-%m-%d')}.pdf"
     filepath = os.path.join(PDF_DIR, filename)
     pdf.output(filepath)
     return filepath
 
 
-def send_email_with_pdf(pdf_path: str, today_name: str, sl_now: datetime):
+def send_email_with_pdf(pdf_path: str, today_name: str, sl_now: datetime, data_warnings: list = None):
     if not SENDER_APP_PASSWORD:
         raise ValueError("GMAIL_APP_PASSWORD environment variable is missing.")
 
@@ -848,6 +928,10 @@ def send_email_with_pdf(pdf_path: str, today_name: str, sl_now: datetime):
     msg["From"] = SENDER_EMAIL
     msg["To"] = RECIPIENT_EMAIL
 
+    warning_text = ""
+    if data_warnings:
+        warning_text = "Data warnings:\n" + "\n".join(f"- {w}" for w in data_warnings) + "\n\n"
+
     body = (
         f"Hi Naveen,\n\n"
         f"Attached is your daily Sri Lanka NLB & DLB statistical lottery prediction report for {today_name}, "
@@ -855,6 +939,7 @@ def send_email_with_pdf(pdf_path: str, today_name: str, sl_now: datetime):
         f"Highlights in today's PDF:\n"
         f"- Priority Section: Today's ({today_name}) NLB & DLB draws with letters, bilingual Zodiac signs (English & Sinhala), and numbers.\n"
         f"- Upcoming Schedule: Predictions for all other days of the week.\n\n"
+        f"{warning_text}"
         f"Best regards,\n"
         f"Automated Lottery Analyzer"
     )
@@ -901,10 +986,13 @@ def main():
 
     today_name = sl_now.strftime("%A")
     day_predictions = analyze_all_days(datasets, has_bilingual_sinhala)
-    pdf_path = generate_pdf_report(day_predictions, today_name, has_unicode_latin, has_bilingual_sinhala, sl_now)
+    data_warnings = find_data_warnings(datasets, sl_now)
+    for w in data_warnings:
+        print(f"DATA WARNING: {w}")
+    pdf_path = generate_pdf_report(day_predictions, today_name, has_unicode_latin, has_bilingual_sinhala, sl_now, data_warnings)
     print(f"PDF generated: {pdf_path}")
 
-    send_email_with_pdf(pdf_path, today_name, sl_now)
+    send_email_with_pdf(pdf_path, today_name, sl_now, data_warnings)
 
 
 if __name__ == "__main__":
